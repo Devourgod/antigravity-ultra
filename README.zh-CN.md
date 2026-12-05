@@ -2,7 +2,7 @@
 
 # AGU · Antigravity Ultra
 
-**本地优先的多会话 AI 协作工作台 —— 基于 Antigravity CLI (`agy`) 与 Gemini ACP 驱动**
+**给 Antigravity (`agy`) / Gemini CLI 加上一个「秒查进度、自动找会话、一键并行派活」的协调器工作台**
 
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
@@ -15,76 +15,88 @@
 
 ---
 
-**AGU (Antigravity Ultra)** 将你的本机开发机变成一个随时随地可访问的多项目、多会话 AI 研发工作台——单二进制部署、内置 SQLite，默认直连你本机的 Antigravity (`agy`) 或 Gemini CLI 订阅（**无需额外 API Key**），桌面端、局域网手机与公网 HTTPS 均可顺畅协作。
+## 为什么做 AGU？（和直接用 Codex / 反重力有什么区别）
 
-区别于零散的终端标签页或一次性聊天框，AGU 把 **轻量管家协调器**、**可并行/可隔离的 ACP 工作会话**、**跨项目工作室总控**、**通宵值守双会话迭代（Autopilot v2）**、**自动主题记忆沉淀** 以及 **单文件成果远程预览交付** 整合进了同一套工作流。
+用过 **Codex、Antigravity、Claude Code** 深度写项目的人，大概率都遇到过同一个瓶颈：
+**瓶颈往往不是 AI 写不动代码，而是你自己被迫当起了“人工调度员”。**
+
+- 想接着昨天改到一半的模块继续调？得翻一长串历史记录找是哪个会话；懒得找直接开新窗口，AI 又得重新摸半天代码。
+- 手头一个会话正在改代码、跑测试，你脑子里突然又冒出两三个互不干扰的想法？只能手动开新标签页、重新交代背景，然后来回切窗口盯进度。
+- 后台哪个干完了、哪个卡在需要你拍板的分叉点，全靠自己一个个点进去翻。
+- 一旦同时推进好几个项目，或者出门想用手机看一眼进度和试玩效果，就更散、更乱。
+
+**AGU 最核心、用起来最舒服的地方，就是在这些重型干活会话前面，多加了一层极轻的「协调器（管家）」。**
+
+你以后基本只需要对着左侧**同一个主对话框**随口说话，找会话、转消息、拆并行、追进度全交给它：
+
+| 常见场景 | 直接用 Codex / 反重力 | 用 AGU（带协调器） |
+| :--- | :--- | :--- |
+| **接着昨天的活继续改** | 自己翻十几个历史窗口找；找不到开新窗，上下文断档 | 主框里直接说，协调器秒扫项目记忆和会话状态，**自动转发到对应旧会话**继续干 |
+| **脑子里一次冒出 3 个活** | 手动开 3 个窗口、一个个交代背景、自己管并发 | 一句话全丢给主框，协调器**同轮拆出多个后台会话并行推进**，不卡当前思路 |
+| **顺口问一句当前进度** | 启动重型 Agent 现查代码和日志，等半天 | 协调器看着自动记好的记忆和会话脉搏，**几秒直接大白话答你** |
+| **盯后台跑完没** | 来回切标签页刷新，卡在确认环节半小时都不知道 | 哪个会话做完或等你拍板，协调器**主动用 1~4 句大白话来汇报**，自带直达链接 |
+| **多项目 + 手机出门跟进** | 各项目隔离，AI 还老发打不开的 `127.0.0.1` 或本地路径 | **工作室总控**统一调度多项目 + 全局记忆；成果单文件上传，手机公网点开就能看 |
 
 ---
 
-## 核心架构
+## 工作方式一眼看懂
 
 ```mermaid
 flowchart LR
-  User["桌面 / 手机 Web 工作台<br/>(React 19 + SSE)"] <--> Server["AGU 服务端<br/>(Go + 纯 Go SQLite)"]
-  Server <--> Coord["项目协调器 / 工作室总控<br/>(支持同轮并行多工具调用)"]
-  Coord -->|dispatch / forward / verify| Sess["ACP 工作会话<br/>(agy acp / gemini --acp)"]
-  Coord -->|start_autopilot| AP["通宵值守 Autopilot v2<br/>(常驻研发 + 独立体验官循环)"]
-  Sess <--> MCP["内置按角色精简 MCP 服务<br/>(agu mcp-serve)"]
-  AP <--> MCP
-  MCP <--> DB["SQLite 持久化存储<br/>会话 · 长期记忆 · 交付成果"]
-  Sess -->|会话完成触发| Scribe["记忆沉淀器 & 整理器<br/>(MEMORY.md + modules/*.md)"]
-  Scribe --> DB
+  You["你（桌面 / 手机浏览器）<br/>只管在主对话框里随口说话"] <--> Coord["轻量协调器（管家）<br/>秒查记忆与会话状态 · 自动找旧会话或并行派活"]
+  Coord -->|"简单问进度 / 记偏好"| You
+  Coord -->|"同主题续聊 → 自动转发"| Old["已有工作会话<br/>（无缝保留原上下文）"]
+  Coord -->|"新需求 / 多任务 → 同轮并行"| New["多个后台 ACP 工作会话<br/>（原汁原味 agy / gemini）"]
+  Old & New -->|"干完活 / 需拍板 / 出了新文件"| Coord
+  Old & New -->|"结束后自动记账"| Mem["项目主题记忆 + 全局记忆<br/>（下次找会话、开新活都秒懂背景）"]
+  Mem -.-> Coord
 ```
 
 ---
 
-## 核心亮点
+## 围绕“省心提效”的几个顺手能力
 
-### 1. 轻两层协调架构与「工作室总控（Studio HQ）」
-- **项目协调器（管家）**：左侧主对话框里的轻量同事——简单问题直接秒答，同主题后续自动复用已有会话（`forward`），复杂或并行需求可在同一轮同时发起多个工作会话（`dispatch`），并在后台完成后用大白话带直达链接向你汇报。
-- **工作室总控（Studio HQ）**：跨项目统筹中枢，一眼看清所有项目进度，支持批量新建项目、跨项目派活、同时启动多个项目的通宵值守，以及维护全工作室共享的 **全局公共记忆**。
-- **原生斜杠指令直通**：支持直接输入 `/goal`、`/boost`、`/teamwork`、`/swarm`、`/plan`、`/grill-me`、`/compact`，零包裹直达 `agy` ACP 原生自主模式。
+### 1. 协调器：快速查找、精准转发、干完主动汇报
+- **自动复用旧会话**：问到或要改之前做过的模块时，协调器会自动定位未归档的老会话（哪怕上一轮已经完成），直接把你的原话（必要时顺手补 1~2 句上下文）转过去，**绝不替干活会话瞎写 1/2/3 步骤限制 AI 智商**。
+- **一句话并行派活**：一句话里带两三件互不干扰的事，协调器一轮就能同时拉起多个工作会话并发推进。
+- **做完主动用大白话找你**：后台任何会话完成、等你选方案、或产出新试玩页/截图，协调器立刻在主对话框里简短汇报，并自动把会话标题变成可点击跳转链接。
 
-### 2. 标准 ACP 工作会话与按角色精简 MCP
-- **流式 ACP 执行器（JSON-RPC 2.0 over stdio）**：实时透出思考过程、文件读写/命令执行活动流与原生 `update_steps` 任务清单；支持按会话切换模型、运行中随时插话纠偏（打断重排）、服务重启后自动续跑。
-- **按角色精简的内置 MCP（`agu mcp-serve`）**：根据会话身份（`standard` / `autopilot-build` / `autopilot-review` / `studio`）精准暴露工具，支持跨会话协同、记忆检索写入、决定卡（`agu_ask_user`）与单文件成果上传，不向模型塞无关噪音。
-- **Git Worktree 隔离与独立验收（`verify`）**：高风险改动可一键在独立 `git worktree` 中进行并可视化看 Diff / 一键合并或丢弃；也可随时拉起严格只读的独立验收会话跑全量构建测试。
-- **防桌面卡顿调度**：Windows 下自动为 ACP 子进程设置 `BELOW_NORMAL_PRIORITY_CLASS`，后台重构建或跑浏览器验收时不抢前台桌面手感。
+### 2. 「工作室总控（Studio HQ）」：跨项目统一调度 + 全局公共记忆
+- 同时推进多个项目时，不用挨个切进去问——在总控里一句话就能盘点全部项目做到哪了、一键批量新建多个项目，或顺手给某个指定项目派单。
+- **全局公共记忆**：在一个项目里踩过的坑、定好的通用规范，写进工作室全局记忆后，所有开启继承的项目每次开工都会自动生效。
 
-### 3. 通宵值守（Autopilot v2）
-- 面向数小时无人值守连续打磨（最长 24 小时）的 **常驻双会话循环**：
-  - **`[值守研发]` 持续研发会话**：全周期保留完整上下文，围绕总目标与制作标准持续推进，不自动归档清空。
-  - **`[值守体验]` 独立体验官（严格只读）**：定期以真实用户/玩家视角直接体验最新产物，将 4~8 句直观感受反馈回传给研发会话驱动下一轮突破。
-- 可将 `reviewEvery` 设为 `0` 切为纯单会话持续研发；支持三级提示词优先级（单任务专属覆写 → 设置面板默认 → 内置默认）。
+### 3. 后台干活依然是原汁原味的 `agy` / `gemini`（不额外花 API 钱）
+- 默认直接通过标准 ACP 协议调用你本机已登录的 **Antigravity CLI (`agy`)** 或 **Gemini CLI (`gemini`)** 订阅额度（**0 API Key**），也支持切换到 Google GenAI Go SDK 或零费用离线 `--mock` 演示模式。
+- **原生指令零干扰直通**：直接输入 `/goal`、`/boost`、`/teamwork`、`/swarm`、`/plan`、`/grill-me`、`/compact`，原样透传给底层 `agy` 执行。
+- **防冲突与兜底**：高风险改动可一键开独立 `git worktree` 隔离，做完可视化看 Diff 一键合并或丢弃；也可以随时一键拉起严格只读的「验收会话」帮忙跑构建和核查。
+- **不卡桌面**：Windows 下自动把后台干活进程设为低于正常 CPU 优先级，一边跑构建/浏览器测试一边用电脑依然顺手。
 
-### 4. 分层主题记忆与全局公共记忆
-- **自动记忆沉淀（Memory Scribe）**：工作会话结束后自动提炼真实里程碑、核心文件与待办尾巴，归并写入 `modules/*.md` 并刷新 `MEMORY.md` 总索引（自动跳过只读验收与体验官会话，避免污染记忆）。
-- **记忆整理器（Memory Curator）**：索引容量逼近上限或手动触发时，自动合并同模块碎片、刷新过时状态、保持记忆高纯度。
-- **工作室全局公共记忆**：通用避坑经验与置顶 `[常驻]` 规范可一键共享给所有继承全局记忆的项目，支持 `global:` 前缀跨库读取。
+### 4. 自动记忆记账，越用越顺手
+- 每次工作会话干完活，后台自动提炼这次改了什么、涉及哪些核心文件、合了没、还剩什么尾巴，更新到项目记忆里（只读验收和体验官会话会自动跳过，不污染记忆）。
+- 以后不管是协调器找旧会话，还是新会话接手老模块，都不用你反复重新解释一遍前情提要。
 
-### 5. 单文件成果上传与异地无障碍预览
-- 会话调用 `agu_publish_artifact` 直接传入单个本地文件路径 `file_path`（最大支持 256 MB，自动识别离线单文件 HTML、PNG/JPG/WebP 图片、MP3/WAV 音频、MP4/WebM 视频、PDF、Markdown、APK/ZIP 等）或内联内容。
-- 后端通过 `/api/artifacts/{id}/raw` 流式提供预览与下载，前端内置图片/音视频/HTML/Markdown/PDF 预览器——局域网和公网手机点开即看，彻底告别打不开的本地路径与 `127.0.0.1` 死链。
+### 5. 手机异地随时看效果 + 睡前挂「通宵值守」
+- **单文件成果直接上传预览**：AI 做完离线试玩 HTML、截图、音视频、PDF 或 APK，直接传文件路径上传到工作台，局域网和公网手机点开链接就能直接预览或下载，不再给你甩打不开的 `127.0.0.1` 或本地磁盘路径。
+- **通宵值守（Autopilot）**：睡前定好总目标和时长（最长 24 小时），后台用一个**常驻研发会话**持续打磨 + 一个**独立只读体验官**每轮真玩几分钟、用 4~8 句大白话回传玩家感受，早上起来直接看迭代成果。
 
-### 6. 多端协作、多人权限与可视化提示词管理
-- **现代响应式界面**：基于 React 19 + TypeScript + Tailwind CSS v4，内置 Gzip 压缩与 SSE 毫秒级实时推送，桌面端与手机端体验一致。
-- **多人账号与权限体系**：支持开启多用户登录、生成一次性邀请链接与项目级权限控制（`owner` / `admin` / `member`），也支持轻量的局域网令牌模式（`--lan`）。
-- **系统提示词可视化定制**：在「设置 → 系统提示词」中可直观查看各角色前后拼接的上下文，修改后热加载立即生效。
+### 6. 透明可改的系统提示词 & 多人协作
+- 在「设置 → 系统提示词」里可以直观看到每个角色收到的完整提示词，按你的习惯随手精简或定制，改完即刻热生效。
+- 支持局域网令牌直连（`--lan`），也支持一键开启多人账号登录、一次性邀请链接和项目级权限管理，配合 Cloudflare Tunnel / frp+Caddy / OpenSSH 反向隧道即可安全公网访问。
 
 ---
 
-## 快速开始
+## 3 分钟快速跑起来
 
-### 环境准备
-- **Go 1.27+**（使用纯 Go SQLite 驱动 `modernc.org/sqlite`，无需安装 C 编译器 / CGO）
+### 依赖准备
+- **Go 1.27+**（内置纯 Go 版 SQLite `modernc.org/sqlite`，无需安装 C 编译器 / CGO）
 - **Node.js 20+**
-- **任选以下一种 AI 后端**：
-  - **Antigravity CLI（`agy`）** *（默认推荐，直连本机订阅，0 API Key）*
-  - **Gemini CLI（`@google/gemini-cli`）** *（OAuth 订阅或 `GEMINI_API_KEY`）*
-  - **Google GenAI Go SDK** *（配置 `GEMINI_API_KEY` 并在设置页切换）*
-  - **离线演示模式（`--mock`）** *（零费用，内置模拟协调器与 ACP 执行器）*
+- **AI 后端任选其一**：
+  - 本机已登录 **Antigravity CLI (`agy`)** *（默认推荐，用你现有订阅，无需 API Key）*
+  - 本机已登录 **Gemini CLI (`gemini`)** *（OAuth 订阅或 `GEMINI_API_KEY`）*
+  - 配置 `GEMINI_API_KEY` 并在设置页切换为 **Gemini Go SDK**
+  - 或直接用 `--mock` 本地离线体验（零费用、无需任何 CLI 或 Key）
 
-### 构建前后端
+### 编译
 
 ```bash
 # 1. 构建前端
@@ -101,7 +113,7 @@ go build -o bin/agu ./cmd/agu
 go build -o bin\agu.exe ./cmd/agu
 ```
 
-### 启动服务
+### 启动
 
 ```bash
 # 默认：仅本机访问（http://127.0.0.1:17890）
@@ -110,17 +122,17 @@ go build -o bin\agu.exe ./cmd/agu
 # 局域网 / 手机访问（首次自动生成访问令牌）
 ./bin/agu serve --lan --data-dir .local
 
-# 离线零费用演示模式
+# 离线零费用体验模式
 ./bin/agu serve --mock
 ```
 
-浏览器打开 `http://127.0.0.1:17890` 即可使用。运行数据（SQLite 数据库、配置、成果与上传文件）默认存放在 `.local/` 目录中。
+浏览器打开 `http://127.0.0.1:17890` 即可使用。所有运行数据（数据库、配置、上传与成果文件）默认保存在 `.local/` 目录。
 
 ---
 
-## 命令行（CLI）
+## 附带命令行（CLI）
 
-AGU 同样内置了简洁的命令行客户端，可直接与运行中的服务端交互：
+除了 Web 界面，AGU 也自带命令行客户端：
 
 ```bash
 agu status
@@ -136,44 +148,41 @@ agu merge|discard|cancel|retry|resolve|reopen --thread <id>
 
 ---
 
-## 异地与公网 HTTPS 部署
+## 公网 HTTPS 远程访问（手机出门也能用）
 
-AGU 适合运行在拥有代码仓库与独显的本机上，同时通过轻量隧道实现安全的公网 HTTPS 访问：
+AGU 跑在你自己的开发机上（直接挨着代码仓库和显卡），配合轻量隧道就能安全挂上自己的域名：
 
-- **方案一 — Cloudflare Tunnel（零 VPS / 零公网 IP）**：详见 [`deploy/cloudflare-tunnel/README.md`](./deploy/cloudflare-tunnel/README.md)。
-- **方案二 — 公网 VPS + frp + Caddy（低延迟直连）**：详见 [`deploy/vps-frp-caddy/README.md`](./deploy/vps-frp-caddy/README.md)。
-- **方案三 — Windows 内置 OpenSSH 反向隧道与后台守护脚本**：在 `~/.ssh/config` 中配置中转主机别名（默认 `agu-relay`），即可使用 [`scripts/start-agu-detached.ps1`](./scripts/start-agu-detached.ps1) 与 [`scripts/stop-agu.ps1`](./scripts/stop-agu.ps1) 一键启停。
+- **方案一 · Cloudflare Tunnel（不用买 VPS、零公网 IP）**：见 [`deploy/cloudflare-tunnel/README.md`](./deploy/cloudflare-tunnel/README.md)
+- **方案二 · VPS + frp + Caddy（国内低延迟直连 HTTPS）**：见 [`deploy/vps-frp-caddy/README.md`](./deploy/vps-frp-caddy/README.md)
+- **方案三 · Windows 内置 OpenSSH 反向隧道脚本**：在 `~/.ssh/config` 配好中转别名（默认 `agu-relay`）后，直接用 [`scripts/start-agu-detached.ps1`](./scripts/start-agu-detached.ps1) / [`scripts/stop-agu.ps1`](./scripts/stop-agu.ps1) 一键后台启停。
 
-> **安全提示**：公网暴露前，请先在工作台左下角 **「开启多人权限」** 创建管理员账号，避免裸奔访问。
+> **安全提醒**：挂公网前，请先在工作台左下角点 **「开启多人权限」** 创建管理员账号，避免裸奔访问。
 
 ---
 
-## 项目结构
+## 目录结构
 
 ```text
-cmd/agu/                 serve / CLI 入口与 stdio MCP 桥接（mcp-serve）
-internal/domain/         核心领域模型（Project / Thread / Activity / Permission / Decision / Autopilot / Diff）
-internal/config/         配置与可定制系统提示词读写
-internal/storage/        纯 Go SQLite 表结构、迁移、事件流、鉴权、记忆与成果存储
-internal/providers/      Antigravity CLI (agy)、Gemini CLI、Google GenAI Go SDK 与 Mock 提供器
-internal/acp/            ACP JSON-RPC 2.0 stdio 客户端（流式更新、权限回调、进程优先级控制）
-internal/agent/          协调器、ACP 会话运行时、通宵值守 Autopilot v2、Worktree Diff/合并、记忆沉淀与整理
-internal/api/            HTTP + SSE API、单文件成果流式传输、多人鉴权与预览服务
+cmd/agu/                 命令行入口、HTTP 服务启动与内置 MCP 服务（mcp-serve）
+internal/domain/         核心数据模型（项目 / 会话 / 活动流 / 权限 / 决定卡 / 值守 / Diff）
+internal/config/         配置与可热重载的系统提示词管理
+internal/storage/        纯 Go SQLite 表结构、迁移、事件流、账号鉴权、记忆与成果存储
+internal/providers/      Antigravity CLI (agy)、Gemini CLI、Gemini Go SDK 与 Mock 适配
+internal/acp/            ACP JSON-RPC 2.0 客户端（流式推送、双向权限、子进程优先级）
+internal/agent/          协调器路由、ACP 会话运行时、通宵值守、Worktree Diff/合并、记忆沉淀整理
+internal/api/            HTTP + SSE 接口、成果流式预览下载、多人权限与隔离预览服务
 internal/bus/            进程内实时事件总线
-apps/web/                Vite + React 19 + TypeScript + Tailwind CSS v4 前端工作台
-deploy/                  Cloudflare Tunnel 与 VPS（frp + Caddy）部署示例配置
+apps/web/                React 19 + TypeScript + Tailwind CSS v4 桌面/手机工作台
+deploy/                  Cloudflare Tunnel 与 VPS (frp + Caddy) 部署示例
 scripts/                 Windows 独立后台启动与 OpenSSH 反向隧道守护脚本
 ```
 
 ---
 
-## 测试与验证
+## 测试
 
 ```bash
-# 运行全部后端测试
 go test -count=1 ./...
-
-# 前端类型检查与生产构建
 cd apps/web && npm run build
 ```
 
@@ -181,4 +190,4 @@ cd apps/web && npm run build
 
 ## 开源协议
 
-本项目基于 [MIT License](./LICENSE) 开源。
+基于 [MIT License](./LICENSE) 开源。
