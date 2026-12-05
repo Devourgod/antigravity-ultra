@@ -1,0 +1,1153 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"agu/internal/bus"
+	"agu/internal/config"
+	"agu/internal/domain"
+	"agu/internal/providers"
+	"agu/internal/storage"
+)
+
+type CoordinatorState struct {
+	Busy  bool      `json:"busy"`
+	Phase string    `json:"phase,omitempty"` // thinking | reporting
+	Label string    `json:"label,omitempty"`
+	Since time.Time `json:"since,omitempty"`
+}
+
+type Runtime struct {
+	store *storage.Store
+	hub   *bus.Hub
+
+	cfgMu sync.RWMutex
+	cfg   config.Config
+	prov  providers.Provider
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wake   chan struct{}
+	apWake chan struct{}
+	apMu   sync.Mutex
+	wg     sync.WaitGroup
+
+	mu              sync.Mutex
+	running         map[string]bool
+	coordBusy       map[string]bool
+	memBusy         map[string]bool
+	coordState      map[string]CoordinatorState
+	activeRuns       map[string]*activeSessionRun
+	lastConsolidate  map[string]time.Time
+	modelsCache      []providers.ModelOption
+	modelsCacheAt    time.Time
+	modelsRefreshing bool
+}
+
+func New(store *storage.Store, cfg config.Config, prov providers.Provider, hub *bus.Hub) *Runtime {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Runtime{
+		store:           store,
+		cfg:             cfg,
+		prov:            prov,
+		hub:             hub,
+		ctx:             ctx,
+		cancel:          cancel,
+		wake:            make(chan struct{}, 1),
+		apWake:          make(chan struct{}, 1),
+		running:         map[string]bool{},
+		coordBusy:       map[string]bool{},
+		memBusy:         map[string]bool{},
+		coordState:      map[string]CoordinatorState{},
+		activeRuns:      map[string]*activeSessionRun{},
+		lastConsolidate: map[string]time.Time{},
+	}
+}
+
+func (r *Runtime) CoordinatorStatus(projectID string) CoordinatorState {
+	r.mu.Lock()
+	st := r.coordState[projectID]
+	r.mu.Unlock()
+	return st
+}
+
+func (r *Runtime) setCoordinatorState(projectID string, st CoordinatorState) {
+	r.mu.Lock()
+	if st.Busy {
+		if cur := r.coordState[projectID]; cur.Busy && st.Since.IsZero() {
+			st.Since = cur.Since
+		}
+		if st.Since.IsZero() {
+			st.Since = time.Now().UTC()
+		}
+		r.coordState[projectID] = st
+	} else {
+		delete(r.coordState, projectID)
+	}
+	r.mu.Unlock()
+	r.publishEphemeral(projectID, "", "", "coordinator.status", st)
+}
+
+func (r *Runtime) Config() config.Config {
+	r.cfgMu.RLock()
+	defer r.cfgMu.RUnlock()
+	return r.cfg
+}
+
+func (r *Runtime) Provider() providers.Provider {
+	r.cfgMu.RLock()
+	defer r.cfgMu.RUnlock()
+	return r.prov
+}
+
+// UpdateConfig hot-applies new Gemini / Antigravity CLI settings and swaps the provider live.
+func (r *Runtime) UpdateConfig(cfg config.Config) error {
+	var nextProv providers.Provider
+	switch cfg.Provider {
+	case "mock":
+		nextProv = providers.NewMock()
+	case "agy":
+		bin := ""
+		if cfg.CLI.Engine == "agy" {
+			bin = cfg.CLI.Binary
+		}
+		if _, err := providers.ResolveAgyBinary(bin); err != nil {
+			return err
+		}
+		nextProv = providers.NewAgy(bin, cfg.Gemini.CoordinatorModel)
+	case "gemini":
+		if cfg.APIKey() == "" {
+			return fmt.Errorf("切换到 Gemini Go SDK 模式需要先填写 GEMINI_API_KEY")
+		}
+		p, err := providers.NewGemini(r.ctx, cfg.APIKey())
+		if err != nil {
+			return err
+		}
+		nextProv = p
+	default: // gemini-cli (BYOS OAuth subscription)
+		bin := ""
+		if cfg.CLI.Engine == "gemini-cli" {
+			bin = cfg.CLI.Binary
+		}
+		nextProv = providers.NewGeminiCLI(bin, cfg.CLI.AuthMode, cfg.APIKey(), cfg.CLI.Model)
+	}
+	r.cfgMu.Lock()
+	oldProv := r.prov
+	r.cfg = cfg
+	r.prov = nextProv
+	r.cfgMu.Unlock()
+	if closer, ok := oldProv.(io.Closer); ok && oldProv != nextProv {
+		_ = closer.Close()
+	}
+	return nil
+}
+
+type SystemStatus struct {
+	Provider         string `json:"provider"`
+	CLIEngine        string `json:"cliEngine"`
+	AgyAvailable     bool   `json:"agyAvailable"`
+	AgyResolvedPath  string `json:"agyResolvedPath,omitempty"`
+	APIKeyConfigured bool   `json:"apiKeyConfigured"`
+	OAuthConfigured  bool   `json:"oauthConfigured"`
+	CLIAuthMode      string `json:"cliAuthMode"`
+	CoordinatorModel string `json:"coordinatorModel"`
+	CuratorModel     string `json:"curatorModel"`
+	CLIBinary        string `json:"cliBinary"`
+	CLIAvailable     bool   `json:"cliAvailable"`
+	CLIResolvedPath  string `json:"cliResolvedPath,omitempty"`
+	CLIFallbackNpx    bool   `json:"cliFallbackNpx"`
+	CLIModel          string `json:"cliModel,omitempty"`
+	PermissionPolicy  string `json:"permissionPolicy"`
+	ShowActivityTrace bool   `json:"showActivityTrace"`
+}
+
+func DetectGeminiOAuth() bool {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	for _, rel := range []string{
+		filepath.Join(".gemini", "oauth_creds.json"),
+		filepath.Join(".gemini", "google_accounts.json"),
+	} {
+		if info, err := os.Stat(filepath.Join(home, rel)); err == nil && info.Size() > 2 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) SystemStatus() SystemStatus {
+	cfg := r.Config()
+	prov := r.Provider()
+	st := SystemStatus{
+		Provider:         prov.Name(),
+		CLIEngine:        cfg.CLI.Engine,
+		APIKeyConfigured: cfg.APIKey() != "",
+		OAuthConfigured:  DetectGeminiOAuth(),
+		CLIAuthMode:      cfg.CLI.AuthMode,
+		CoordinatorModel: cfg.Gemini.CoordinatorModel,
+		CuratorModel:     cfg.Gemini.CuratorModel,
+		CLIBinary:         cfg.CLI.Binary,
+		CLIModel:          cfg.CLI.Model,
+		PermissionPolicy:  cfg.CLI.PermissionPolicy,
+		ShowActivityTrace: cfg.CLI.ShowActivityTrace,
+	}
+	if p, err := providers.ResolveAgyBinary(""); err == nil {
+		st.AgyAvailable = true
+		st.AgyResolvedPath = p
+	}
+	if p, _, viaNpx, err := providers.ResolveCLIBinary("gemini"); err == nil {
+		st.CLIAvailable = true
+		st.CLIResolvedPath = p
+		st.CLIFallbackNpx = viaNpx
+	}
+	return st
+}
+
+var fallbackModelOptions = []providers.ModelOption{
+	{ID: "gemini-4-neon-xhigh", Name: "Gemini 4 Neon (XHigh)"},
+	{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)"},
+	{ID: "gemini-4-neon-medium", Name: "Gemini 4 Neon (Medium)"},
+	{ID: "gemini-4-neon-low", Name: "Gemini 4 Neon (Low)"},
+	{ID: "gemini-4-carbon-high", Name: "Gemini 4 Carbon (High)"},
+	{ID: "gemini-4-carbon-medium", Name: "Gemini 4 Carbon (Medium)"},
+	{ID: "gemini-4-carbon-low", Name: "Gemini 4 Carbon (Low)"},
+	{ID: "gemini-4-hydrogen-xhigh", Name: "Gemini 4 Hydrogen (XHigh)"},
+	{ID: "gemini-4-hydrogen-high", Name: "Gemini 4 Hydrogen (High)"},
+	{ID: "gemini-4-hydrogen-medium", Name: "Gemini 4 Hydrogen (Medium)"},
+	{ID: "gemini-4-hydrogen-low", Name: "Gemini 4 Hydrogen (Low)"},
+	{ID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)"},
+	{ID: "claude-opus-5-5-medium", Name: "Claude Opus 5.5 (Medium)"},
+	{ID: "claude-opus-5-5-low", Name: "Claude Opus 5.5 (Low)"},
+	{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 (High)"},
+	{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 (Medium)"},
+	{ID: "claude-sonnet-5-5-low", Name: "Claude Sonnet 5.5 (Low)"},
+}
+
+func (r *Runtime) refreshModelsAsync() {
+	r.mu.Lock()
+	if r.modelsRefreshing {
+		r.mu.Unlock()
+		return
+	}
+	r.modelsRefreshing = true
+	r.mu.Unlock()
+
+	go func() {
+		defer func() {
+			r.mu.Lock()
+			r.modelsRefreshing = false
+			r.mu.Unlock()
+		}()
+		cfg := r.Config()
+		if cfg.CLI.Engine != "agy" && cfg.Provider != "agy" {
+			return
+		}
+		if list, err := providers.ListAgyModels(r.ctx, ""); err == nil && len(list) > 0 {
+			r.mu.Lock()
+			r.modelsCache = list
+			r.modelsCacheAt = time.Now()
+			r.mu.Unlock()
+		}
+	}()
+}
+
+// ListModels returns available models instantaneously from an in-memory SWR cache
+// (refreshing from `agy models` asynchronously in the background) so settings and
+// per-session model pickers never block on a 4-5s CLI subprocess call.
+func (r *Runtime) ListModels(ctx context.Context, forceRefresh ...bool) []providers.ModelOption {
+	force := len(forceRefresh) > 0 && forceRefresh[0]
+	cfg := r.Config()
+	if cfg.CLI.Engine == "agy" || cfg.Provider == "agy" {
+		if force {
+			if list, err := providers.ListAgyModels(ctx, ""); err == nil && len(list) > 0 {
+				r.mu.Lock()
+				r.modelsCache = list
+				r.modelsCacheAt = time.Now()
+				r.mu.Unlock()
+				return append([]providers.ModelOption(nil), list...)
+			}
+		}
+		r.mu.Lock()
+		cached := r.modelsCache
+		age := time.Since(r.modelsCacheAt)
+		r.mu.Unlock()
+		if len(cached) > 0 {
+			if age > 15*time.Minute {
+				r.refreshModelsAsync()
+			}
+			return append([]providers.ModelOption(nil), cached...)
+		}
+		// Cache cold: return instant fallback list right away and warm real `agy models` in background.
+		r.refreshModelsAsync()
+	}
+	return append([]providers.ModelOption(nil), fallbackModelOptions...)
+}
+
+func (r *Runtime) Start() error {
+	// Warm the live `agy models` cache in the background on startup so the first UI request is 0ms.
+	r.refreshModelsAsync()
+	_ = r.store.RecoverStaleRunningJobs(r.ctx)
+	threads, err := r.store.RecoverInterrupted(r.ctx)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, threadID := range threads {
+		t, err := r.store.GetThread(r.ctx, threadID)
+		if err != nil || t.Kind != domain.ThreadSession {
+			continue
+		}
+		seen[t.ID] = true
+		_ = r.store.EnqueueJob(r.ctx, t.ProjectID, "session", t.ID, map[string]any{"recovered": true}, time.Second)
+	}
+	if queued, err := r.store.QueuedSessions(r.ctx); err == nil {
+		for _, t := range queued {
+			if seen[t.ID] {
+				continue
+			}
+			_ = r.store.EnqueueJob(r.ctx, t.ProjectID, "session", t.ID, map[string]any{}, time.Second)
+		}
+	}
+	r.wg.Add(1)
+	go r.jobLoop()
+	r.wg.Add(1)
+	go r.autopilotLoop()
+	r.Wake()
+	r.WakeAutopilot()
+	return nil
+}
+
+func (r *Runtime) Close() {
+	r.cancel()
+	r.mu.Lock()
+	for _, run := range r.activeRuns {
+		if run.cancel != nil {
+			run.cancel()
+		}
+	}
+	r.mu.Unlock()
+	r.wg.Wait()
+	if closer, ok := r.Provider().(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
+func (r *Runtime) Wake() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runtime) jobLoop() {
+	defer r.wg.Done()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		jobs, err := r.store.LeaseJobs(r.ctx, 32)
+		if err != nil {
+			log.Printf("lease jobs: %v", err)
+		}
+		for _, job := range jobs {
+			j := job
+			switch j.Kind {
+			case "coordinator":
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					r.handleCoordinatorJob(j)
+				}()
+			case "coordinator_report":
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					r.handleCoordinatorReportJob(j)
+				}()
+			case "session":
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					r.handleSessionJob(j)
+				}()
+			case "consolidate":
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					r.handleConsolidateJob(j)
+				}()
+			case "memory_sync":
+				r.wg.Add(1)
+				go func() {
+					defer r.wg.Done()
+					r.handleMemorySyncJob(j)
+				}()
+			default:
+				_ = r.store.CompleteJob(r.ctx, j.ID)
+			}
+		}
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-r.wake:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *Runtime) handleCoordinatorJob(job domain.Job) {
+	r.mu.Lock()
+	if r.coordBusy[job.ProjectID] {
+		r.mu.Unlock()
+		_ = r.store.CompleteJob(r.ctx, job.ID)
+		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "coordinator", job.ProjectID, map[string]any{}, 300*time.Millisecond)
+		return
+	}
+	r.coordBusy[job.ProjectID] = true
+	r.mu.Unlock()
+	r.setCoordinatorState(job.ProjectID, CoordinatorState{
+		Busy:  true,
+		Phase: "thinking",
+		Label: "管家正在思考与安排…",
+	})
+	defer func() {
+		r.mu.Lock()
+		delete(r.coordBusy, job.ProjectID)
+		r.mu.Unlock()
+		r.setCoordinatorState(job.ProjectID, CoordinatorState{Busy: false})
+	}()
+
+	if err := r.runCoordinator(r.ctx, job.ProjectID); err != nil {
+		log.Printf("coordinator %s: %v", job.ProjectID, err)
+		_ = r.store.FailJob(r.ctx, job.ID, err.Error())
+		if coord, err2 := r.store.CoordinatorThread(r.ctx, job.ProjectID); err2 == nil {
+			msg, _ := r.store.AddMessage(r.ctx, storage.MessageInput{
+				ProjectID: job.ProjectID, ThreadID: coord.ID, Role: "system", Kind: "note",
+				Body: "协调器调用失败：" + err.Error(),
+			})
+			r.publishMessage(r.ctx, msg)
+		}
+		return
+	}
+	_ = r.store.CompleteJob(r.ctx, job.ID)
+}
+
+func (r *Runtime) handleCoordinatorReportJob(job domain.Job) {
+	r.mu.Lock()
+	if r.coordBusy[job.ProjectID] {
+		r.mu.Unlock()
+		_ = r.store.CompleteJob(r.ctx, job.ID)
+		var payload map[string]any
+		_ = json.Unmarshal([]byte(job.Payload), &payload)
+		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "coordinator_report", job.Ref, payload, 400*time.Millisecond)
+		return
+	}
+	r.coordBusy[job.ProjectID] = true
+	r.mu.Unlock()
+	var payload coordinatorReportPayload
+	_ = json.Unmarshal([]byte(job.Payload), &payload)
+	if payload.ThreadID == "" {
+		payload.ThreadID = job.Ref
+	}
+	label := "管家正在整理进展汇报…"
+	if th, err := r.store.GetThread(r.ctx, payload.ThreadID); err == nil && th.Title != "" {
+		label = fmt.Sprintf("管家正在整理「%s」的进展汇报…", th.Title)
+	}
+	r.setCoordinatorState(job.ProjectID, CoordinatorState{
+		Busy:  true,
+		Phase: "reporting",
+		Label: label,
+	})
+	defer func() {
+		r.mu.Lock()
+		delete(r.coordBusy, job.ProjectID)
+		r.mu.Unlock()
+		r.setCoordinatorState(job.ProjectID, CoordinatorState{Busy: false})
+	}()
+
+	if err := r.runCoordinatorReport(r.ctx, job.ProjectID, payload); err != nil {
+		log.Printf("coordinator_report %s/%s: %v", job.ProjectID, payload.ThreadID, err)
+	}
+	_ = r.store.CompleteJob(r.ctx, job.ID)
+}
+
+func (r *Runtime) handleSessionJob(job domain.Job) {
+	threadID := job.Ref
+	var payload struct {
+		Interrupted bool `json:"interrupted"`
+		Recovered   bool `json:"recovered"`
+	}
+	_ = json.Unmarshal([]byte(job.Payload), &payload)
+
+	maxConcurrent := r.Config().Limits.MaxConcurrentSessions
+	if maxConcurrent <= 0 {
+		maxConcurrent = 8
+	}
+	effectiveLimit := maxConcurrent
+	if th, err := r.store.GetThread(r.ctx, threadID); err == nil && !isAutopilotThreadTitle(th.Title) {
+		// Interactive manual user sessions should never get blocked behind background Autopilot loops.
+		effectiveLimit = maxConcurrent + 4
+	}
+
+	r.mu.Lock()
+	if r.running[threadID] {
+		r.mu.Unlock()
+		_ = r.store.CompleteJob(r.ctx, job.ID)
+		return
+	}
+	if len(r.running) >= effectiveLimit {
+		r.mu.Unlock()
+		_ = r.store.CompleteJob(r.ctx, job.ID)
+		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "session", threadID, map[string]any{
+			"interrupted": payload.Interrupted,
+			"recovered":   payload.Recovered,
+		}, 2500*time.Millisecond)
+		return
+	}
+	r.running[threadID] = true
+	r.mu.Unlock()
+
+	requeue, nextInterrupted, err := r.runSession(r.ctx, threadID, payload.Interrupted, payload.Recovered)
+
+	r.mu.Lock()
+	delete(r.running, threadID)
+	r.mu.Unlock()
+
+	if err != nil {
+		log.Printf("session %s: %v", threadID, err)
+		_ = r.store.FailJob(r.ctx, job.ID, err.Error())
+		r.Wake()
+		r.WakeAutopilot()
+		return
+	}
+	_ = r.store.CompleteJob(r.ctx, job.ID)
+
+	if requeue {
+		ev, _ := r.store.SetThreadStatus(r.ctx, threadID, domain.StatusQueued)
+		r.publishEvent(ev)
+		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "session", threadID, map[string]any{"interrupted": nextInterrupted}, 0)
+	}
+	r.Wake()
+	r.WakeAutopilot()
+}
+
+// SubmitUserMessage appends a user message to either the coordinator (threadID=="")
+// or a specific work session and wakes the appropriate handler.
+func (r *Runtime) SubmitUserMessage(ctx context.Context, projectID, threadID, body, role, opID, attachments string, authorName ...string) (domain.Message, error) {
+	author := ""
+	if len(authorName) > 0 {
+		author = strings.TrimSpace(authorName[0])
+	}
+	return r.submitMessageWithRefs(ctx, projectID, threadID, body, role, opID, attachments, "[]", author, false)
+}
+
+// SubmitThreadMessage appends a user message to a work session with optional immediate
+// mid-run interruption so the agent immediately switches to the new steering instruction.
+func (r *Runtime) SubmitThreadMessage(ctx context.Context, projectID, threadID, body, opID, attachments, authorName string, interrupt bool) (domain.Message, error) {
+	return r.submitMessageWithRefs(ctx, projectID, threadID, body, "user", opID, attachments, "[]", strings.TrimSpace(authorName), interrupt)
+}
+
+// ForwardToSession relays a message from the coordinator into an existing work session,
+// tagging refs=["coordinator"] so the session UI renders it as a subtle collapsible relay note.
+func (r *Runtime) ForwardToSession(ctx context.Context, projectID, threadID, body, attachments string) (domain.Message, error) {
+	return r.submitMessageWithRefs(ctx, projectID, threadID, body, "user", "", attachments, `["coordinator"]`, "", false)
+}
+
+func (r *Runtime) submitMessageWithRefs(ctx context.Context, projectID, threadID, body, role, opID, attachments, refs, authorName string, interrupt bool) (domain.Message, error) {
+	if role == "" {
+		role = "user"
+	}
+	if attachments == "" {
+		attachments = "[]"
+	}
+	if refs == "" {
+		refs = "[]"
+	}
+	var target domain.Thread
+	var err error
+	if threadID == "" {
+		target, err = r.store.CoordinatorThread(ctx, projectID)
+	} else {
+		target, err = r.store.GetThread(ctx, threadID)
+	}
+	if err != nil {
+		return domain.Message{}, err
+	}
+	msg, inserted, err := r.store.AddMessageOnce(ctx, storage.MessageInput{
+		ProjectID: projectID, ThreadID: target.ID, Role: role, Kind: "chat",
+		Body: body, Refs: refs, Attachments: attachments, AuthorName: authorName, OperationKey: opID,
+	})
+	if err != nil {
+		return domain.Message{}, err
+	}
+	if !inserted {
+		return msg, nil
+	}
+	r.publishMessage(ctx, msg)
+
+	if target.Kind == domain.ThreadCoordinator {
+		r.setCoordinatorState(projectID, CoordinatorState{
+			Busy:  true,
+			Phase: "thinking",
+			Label: "管家正在理解你的需求…",
+			Since: time.Now().UTC(),
+		})
+		delay := time.Duration(r.Config().Coordinator.BatchWindowMS) * time.Millisecond
+		if has, _ := r.store.HasPendingJob(ctx, projectID, "coordinator", projectID); !has {
+			_ = r.store.EnqueueJob(ctx, projectID, "coordinator", projectID, map[string]any{}, delay)
+		}
+		r.Wake()
+		return msg, nil
+	}
+
+	// User sent a message directly to a work session: supersede open decision cards & wake it.
+	_ = r.store.SupersedePendingDecisions(ctx, target.ID)
+	if target.Resolution == domain.ResolutionResolved {
+		ev, _ := r.store.SetResolution(ctx, target.ID, domain.ResolutionOpen)
+		r.publishEvent(ev)
+	}
+	r.mu.Lock()
+	busy := r.running[target.ID]
+	run := r.activeRuns[target.ID]
+	r.mu.Unlock()
+	if !busy {
+		ev, _ := r.store.SetThreadStatus(ctx, target.ID, domain.StatusQueued)
+		r.publishEvent(ev)
+		_ = r.store.EnqueueJob(ctx, projectID, "session", target.ID, map[string]any{"interrupted": interrupt}, 0)
+		r.Wake()
+	} else if interrupt {
+		_ = r.store.CancelPendingPermissions(ctx, target.ID)
+		if run != nil {
+			run.interruptedForFollowup.Store(true)
+			r.cancelActiveRun(run)
+		}
+	}
+	return msg, nil
+}
+
+// CreateSession opens a new work/readonly/verify session and queues its first turn.
+func (r *Runtime) CreateSession(ctx context.Context, projectID, parentID, title, brief, mode string, forceWorktree bool, attachments string, modelOverride ...string) (domain.Thread, error) {
+	if mode == "" {
+		mode = domain.ModeWork
+	}
+	if attachments == "" {
+		attachments = "[]"
+	}
+	project, err := r.store.GetProject(ctx, projectID)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	th, err := r.store.CreateThread(ctx, project.ID, domain.ThreadSession, parentID, title, mode)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	if len(modelOverride) > 0 && strings.TrimSpace(modelOverride[0]) != "" {
+		_ = r.store.SetThreadModel(ctx, th.ID, strings.TrimSpace(modelOverride[0]))
+		th.Model = strings.TrimSpace(modelOverride[0])
+	}
+	r.emit(ctx, project.ID, th.ID, "", "thread.created", th)
+
+	msg, err := r.store.AddMessage(ctx, storage.MessageInput{
+		ProjectID: project.ID, ThreadID: th.ID, Role: "user", Kind: "chat",
+		Body: brief, Attachments: attachments,
+	})
+	if err != nil {
+		return th, err
+	}
+	r.publishMessage(ctx, msg)
+	_ = r.store.EnqueueJob(ctx, project.ID, "session", th.ID, map[string]any{}, 0)
+	r.Wake()
+	return th, nil
+}
+
+// SpawnVerify starts an independent read-only Gemini CLI verification session
+// targeting an existing session (and its worktree if present).
+func (r *Runtime) SpawnVerify(ctx context.Context, targetThreadID, criteria string) (domain.Thread, error) {
+	target, err := r.store.GetThread(ctx, targetThreadID)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "请对会话「%s」的改动执行独立全量验收（只读，不修改源码）。\n", target.Title)
+	if strings.TrimSpace(criteria) != "" {
+		fmt.Fprintf(&b, "重点验收标准：%s\n", criteria)
+	}
+	if msgs, _ := r.store.ListMessages(ctx, target.ID, 6); len(msgs) > 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Body) != "" {
+				fmt.Fprintf(&b, "\n实现会话提交的报告摘要：\n%s\n", clip(msgs[i].Body, 1200))
+				break
+			}
+		}
+	}
+	title := "验收：" + clip(target.Title, 18)
+	return r.CreateSession(ctx, target.ProjectID, target.ID, title, b.String(), domain.ModeVerify, false, "[]")
+}
+
+func (r *Runtime) Decide(ctx context.Context, threadID, decisionID, optionID string) error {
+	dec, err := r.store.Decide(ctx, threadID, decisionID, optionID)
+	if err != nil {
+		return err
+	}
+	var opts []domain.DecisionOption
+	_ = json.Unmarshal([]byte(dec.Options), &opts)
+	label := optionID
+	for _, o := range opts {
+		if o.ID == optionID {
+			label = o.Label
+			break
+		}
+	}
+	r.emit(ctx, dec.ProjectID, threadID, "", "decision.chosen", map[string]any{
+		"decisionId": decisionID, "optionId": optionID, "label": label,
+	})
+	msg, err := r.store.AddMessage(ctx, storage.MessageInput{
+		ProjectID: dec.ProjectID, ThreadID: threadID, Role: "user", Kind: "chat",
+		Body: "选择：" + label,
+	})
+	if err == nil {
+		r.publishMessage(ctx, msg)
+	}
+	ev, _ := r.store.SetThreadStatus(ctx, threadID, domain.StatusQueued)
+	r.publishEvent(ev)
+	_ = r.store.EnqueueJob(ctx, dec.ProjectID, "session", threadID, map[string]any{}, 0)
+	r.Wake()
+	return nil
+}
+
+func (r *Runtime) DecidePermission(ctx context.Context, permissionID, optionID string) (domain.Permission, error) {
+	perm, ev, err := r.store.DecidePermission(ctx, permissionID, optionID)
+	if err != nil {
+		return perm, err
+	}
+	r.publishEvent(ev)
+	r.signalPermChan(perm.ThreadID, perm.ID, optionID)
+	return perm, nil
+}
+
+func (r *Runtime) CancelThread(ctx context.Context, threadID string) error {
+	r.mu.Lock()
+	run := r.activeRuns[threadID]
+	r.mu.Unlock()
+	if run != nil {
+		run.interruptedForFollowup.Store(false)
+		r.cancelActiveRun(run)
+	}
+	_ = r.store.CancelPendingPermissions(ctx, threadID)
+	_ = r.store.FinishRunningActivities(ctx, threadID, "error")
+	ev, err := r.store.SetThreadStatus(ctx, threadID, domain.StatusCancelled)
+	if err != nil {
+		return err
+	}
+	r.publishEvent(ev)
+	r.WakeAutopilot()
+	return nil
+}
+
+// InterruptThread immediately stops the currently running turn and re-queues the
+// session to process queued follow-up user messages without requiring a manual retry.
+func (r *Runtime) InterruptThread(ctx context.Context, threadID string) error {
+	r.mu.Lock()
+	busy := r.running[threadID]
+	run := r.activeRuns[threadID]
+	r.mu.Unlock()
+	if !busy {
+		return r.RetryThread(ctx, threadID)
+	}
+	_ = r.store.CancelPendingPermissions(ctx, threadID)
+	if run != nil {
+		run.interruptedForFollowup.Store(true)
+		r.cancelActiveRun(run)
+	}
+	return nil
+}
+
+func (r *Runtime) RetryThread(ctx context.Context, threadID string) error {
+	t, err := r.store.GetThread(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	ev, err := r.store.SetThreadStatus(ctx, threadID, domain.StatusQueued)
+	if err != nil {
+		return err
+	}
+	r.publishEvent(ev)
+	_ = r.store.EnqueueJob(ctx, t.ProjectID, "session", threadID, map[string]any{}, 0)
+	r.Wake()
+	return nil
+}
+
+func (r *Runtime) ResolveThread(ctx context.Context, threadID string) error {
+	ev, err := r.store.SetResolution(ctx, threadID, domain.ResolutionResolved)
+	if err != nil {
+		return err
+	}
+	r.publishEvent(ev)
+	r.WakeAutopilot()
+	return nil
+}
+
+func (r *Runtime) ReopenThread(ctx context.Context, threadID string) error {
+	ev, err := r.store.SetResolution(ctx, threadID, domain.ResolutionOpen)
+	if err != nil {
+		return err
+	}
+	r.publishEvent(ev)
+	r.WakeAutopilot()
+	return nil
+}
+
+// DeleteProject stops any in-flight sessions belonging to the project and removes its
+// workbench metadata (threads, messages, artifacts, memories, jobs) without touching files on disk.
+func (r *Runtime) DeleteProject(ctx context.Context, projectID string) error {
+	if threads, err := r.store.ListThreads(ctx, projectID, true); err == nil {
+		for _, th := range threads {
+			r.mu.Lock()
+			run := r.activeRuns[th.ID]
+			r.mu.Unlock()
+			if run != nil {
+				if run.acpClient != nil && run.sessionID != "" {
+					_ = run.acpClient.Cancel(run.sessionID)
+				}
+				if run.cancel != nil {
+					run.cancel()
+				}
+			}
+		}
+	}
+	r.mu.Lock()
+	delete(r.coordState, projectID)
+	r.mu.Unlock()
+	return r.store.DeleteProject(ctx, projectID)
+}
+
+func detectArtifactKind(name, ext string) string {
+	e := strings.ToLower(strings.TrimSpace(ext))
+	if e == "" {
+		e = strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	}
+	switch e {
+	case ".html", ".htm":
+		return "html"
+	case ".md", ".markdown":
+		return "markdown"
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico":
+		return "image"
+	case ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac":
+		return "audio"
+	case ".mp4", ".webm", ".mov":
+		return "video"
+	case ".diff", ".patch":
+		return "diff"
+	default:
+		return "file"
+	}
+}
+
+func formatArtifactReply(art domain.Artifact, ver int, size int64) string {
+	sz := formatByteSize(size)
+	switch art.Kind {
+	case "image":
+		return fmt.Sprintf("已上传图片「%s」（v%d，%s），局域网与公网手机均可直接预览。正文请直接贴：![%s](/api/artifacts/%s/raw) 或链接 [%s](agu-artifact://%s)",
+			art.Name, ver, sz, art.Name, art.ID, art.Name, art.ID)
+	case "html":
+		return fmt.Sprintf("已上传网页「%s」（v%d，%s），局域网与公网手机均可直接点开试玩。正文请直接贴：[%s](agu-artifact://%s)（直链：/api/artifacts/%s/preview）",
+			art.Name, ver, sz, art.Name, art.ID, art.ID)
+	case "audio", "video":
+		return fmt.Sprintf("已上传媒体「%s」（v%d，%s），局域网与公网手机均可在线播放或下载。正文请直接贴：[%s](agu-artifact://%s)（直链：/api/artifacts/%s/raw）",
+			art.Name, ver, sz, art.Name, art.ID, art.ID)
+	default:
+		return fmt.Sprintf("已上传文件「%s」（v%d，%s），局域网与公网手机均可直接查看或下载。正文请直接贴：[%s](agu-artifact://%s)（下载直链：/api/artifacts/%s/raw?download=1）",
+			art.Name, ver, sz, art.Name, art.ID, art.ID)
+	}
+}
+
+func (r *Runtime) PublishArtifact(ctx context.Context, threadID, kind, name, content string) (string, error) {
+	if strings.TrimSpace(kind) == "" {
+		kind = detectArtifactKind(name, "")
+	}
+	art, ver, err := r.publishArtifactRecord(ctx, threadID, kind, name, content)
+	if err != nil {
+		return "", err
+	}
+	return formatArtifactReply(art, ver, int64(len(content))), nil
+}
+
+// PublishArtifactFile uploads a single local file (HTML, image, audio, video, markdown, APK, ZIP, etc.)
+// into AGU's artifact store so remote/mobile clients can preview or download it directly over HTTP(S).
+func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, name, kind string) (string, error) {
+	t, err := r.store.GetThread(ctx, threadID)
+	if err != nil {
+		return "", err
+	}
+	project, err := r.store.GetProject(ctx, t.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	p := strings.TrimSpace(rawPath)
+	if strings.HasPrefix(strings.ToLower(p), "file:///") {
+		p = p[len("file:///"):]
+		if len(p) >= 2 && p[1] != ':' && !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+	} else if strings.HasPrefix(strings.ToLower(p), "file://") {
+		p = p[len("file://"):]
+	}
+	p = filepath.Clean(filepath.FromSlash(p))
+	if !filepath.IsAbs(p) && strings.TrimSpace(project.Root) != "" {
+		p = filepath.Join(project.Root, p)
+	}
+	absSrc, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("无效的文件路径：%w", err)
+	}
+	info, err := os.Stat(absSrc)
+	if err != nil {
+		return "", fmt.Errorf("找不到要上传的文件 %s：%w", absSrc, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("agu_publish_artifact 仅支持上传单个文件，不能传目录：%s", absSrc)
+	}
+	const maxArtifactBytes = 256 << 20 // 256 MB
+	if info.Size() <= 0 {
+		return "", fmt.Errorf("文件为空，无法上传：%s", absSrc)
+	}
+	if info.Size() > maxArtifactBytes {
+		return "", fmt.Errorf("文件过大（%s），单文件上传上限为 256 MB", formatByteSize(info.Size()))
+	}
+
+	displayName := strings.TrimSpace(name)
+	if displayName == "" {
+		displayName = filepath.Base(absSrc)
+	}
+	ext := strings.ToLower(filepath.Ext(absSrc))
+	if ext == "" {
+		ext = strings.ToLower(filepath.Ext(displayName))
+	}
+	resolvedKind := strings.TrimSpace(kind)
+	if resolvedKind == "" {
+		resolvedKind = detectArtifactKind(displayName, ext)
+	}
+	if ext == "" {
+		switch resolvedKind {
+		case "html":
+			ext = ".html"
+		case "markdown":
+			ext = ".md"
+		case "diff":
+			ext = ".diff"
+		default:
+			ext = ".bin"
+		}
+	}
+
+	dstDir := filepath.Join(r.Config().Server.ArtifactDir, t.ProjectID)
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return "", err
+	}
+	srcFile, err := os.Open(absSrc)
+	if err != nil {
+		return "", err
+	}
+	defer srcFile.Close()
+
+	tmpFile, err := os.CreateTemp(dstDir, "upload-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), srcFile)
+	if closeErr := tmpFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("复制上传文件失败：%w", err)
+	}
+
+	rel := filepath.Join(t.ProjectID, hex.EncodeToString(hasher.Sum(nil))+ext)
+	finalAbs := filepath.Join(r.Config().Server.ArtifactDir, rel)
+	if _, statErr := os.Stat(finalAbs); statErr == nil {
+		// Identical content blob already exists; remove temp copy cleanly.
+		_ = os.Remove(tmpPath)
+		cleanupTmp = false
+	} else {
+		if err := os.Rename(tmpPath, finalAbs); err != nil {
+			return "", fmt.Errorf("保存上传文件失败：%w", err)
+		}
+		cleanupTmp = false
+	}
+
+	art, ver, err := r.store.PublishArtifact(ctx, t.ProjectID, threadID, resolvedKind, displayName, filepath.ToSlash(rel))
+	if err != nil {
+		return "", err
+	}
+	r.emit(ctx, t.ProjectID, threadID, "", "artifact.published", map[string]any{
+		"artifactId": art.ID, "name": art.Name, "kind": art.Kind, "version": ver,
+	})
+	return formatArtifactReply(art, ver, written), nil
+}
+
+func (r *Runtime) publishArtifactRecord(ctx context.Context, threadID, kind, name, content string) (domain.Artifact, int, error) {
+	t, err := r.store.GetThread(ctx, threadID)
+	if err != nil {
+		return domain.Artifact{}, 0, err
+	}
+	sum := sha256.Sum256([]byte(content))
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	if ext == "" {
+		ext = ".txt"
+		switch kind {
+		case "html":
+			ext = ".html"
+		case "markdown":
+			ext = ".md"
+		case "diff":
+			ext = ".diff"
+		}
+	}
+	rel := filepath.Join(t.ProjectID, hex.EncodeToString(sum[:])+ext)
+	abs := filepath.Join(r.Config().Server.ArtifactDir, rel)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return domain.Artifact{}, 0, err
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		return domain.Artifact{}, 0, err
+	}
+	art, ver, err := r.store.PublishArtifact(ctx, t.ProjectID, threadID, kind, name, filepath.ToSlash(rel))
+	if err != nil {
+		return domain.Artifact{}, 0, err
+	}
+	r.emit(ctx, t.ProjectID, threadID, "", "artifact.published", map[string]any{
+		"artifactId": art.ID, "name": art.Name, "kind": art.Kind, "version": ver,
+	})
+	return art, ver, nil
+}
+
+func (r *Runtime) emit(ctx context.Context, projectID, threadID, turnID, typ string, payload any) {
+	ev, err := r.store.AppendEvent(ctx, projectID, threadID, turnID, typ, payload)
+	if err != nil {
+		return
+	}
+	r.hub.Publish(bus.FromEvent(ev))
+}
+
+func (r *Runtime) toProviderMessage(ctx context.Context, m domain.Message) providers.Message {
+	pm := providers.Message{Role: m.Role, Content: m.Body}
+	if m.Role != "user" || m.Attachments == "" || m.Attachments == "[]" {
+		return pm
+	}
+	var atts []domain.Attachment
+	if json.Unmarshal([]byte(m.Attachments), &atts) != nil || len(atts) == 0 {
+		return pm
+	}
+	parts := []providers.ContentPart{}
+	if strings.TrimSpace(m.Body) != "" {
+		parts = append(parts, providers.ContentPart{Type: "text", Text: m.Body})
+	}
+	uploadDir := r.Config().Server.UploadDir
+	var fileNotes []string
+	for _, a := range atts {
+		u, err := r.store.GetUpload(ctx, a.ID)
+		if err != nil {
+			continue
+		}
+		abs := filepath.Join(uploadDir, filepath.FromSlash(u.Path))
+		if full, err := filepath.Abs(abs); err == nil {
+			abs = full
+		}
+		mime := strings.TrimSpace(u.Mime)
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		if isInlineImageMime(mime) {
+			if data, err := os.ReadFile(abs); err == nil && len(data) <= 8<<20 {
+				url := fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(data))
+				parts = append(parts, providers.ContentPart{Type: "image_url", ImageURL: &providers.ImageURL{URL: url}})
+				continue
+			}
+		}
+		name := strings.TrimSpace(u.Name)
+		if name == "" {
+			name = filepath.Base(abs)
+		}
+		fileNotes = append(fileNotes, fmt.Sprintf("[用户上传文件: %s (%s, %s), 本地路径: %s]", name, formatByteSize(u.Size), mime, abs))
+	}
+	if len(fileNotes) > 0 {
+		noteText := strings.Join(fileNotes, "\n")
+		if len(parts) > 0 && parts[0].Type == "text" {
+			parts[0].Text += "\n" + noteText
+		} else {
+			parts = append([]providers.ContentPart{{Type: "text", Text: noteText}}, parts...)
+		}
+	}
+	if len(parts) > 0 {
+		pm.Parts = parts
+	}
+	return pm
+}
+
+func (r *Runtime) registerRun(threadID string, run *activeSessionRun) {
+	r.mu.Lock()
+	r.activeRuns[threadID] = run
+	r.mu.Unlock()
+}
+
+func (r *Runtime) unregisterRun(threadID string) {
+	r.mu.Lock()
+	delete(r.activeRuns, threadID)
+	r.mu.Unlock()
+}
+
+func (r *Runtime) registerPermChan(threadID, permID string) chan string {
+	ch := make(chan string, 1)
+	r.mu.Lock()
+	if run := r.activeRuns[threadID]; run != nil {
+		run.permChans[permID] = ch
+	}
+	r.mu.Unlock()
+	return ch
+}
+
+func (r *Runtime) unregisterPermChan(threadID, permID string) {
+	r.mu.Lock()
+	if run := r.activeRuns[threadID]; run != nil {
+		delete(run.permChans, permID)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) signalPermChan(threadID, permID, optionID string) {
+	r.mu.Lock()
+	var ch chan string
+	if run := r.activeRuns[threadID]; run != nil {
+		ch = run.permChans[permID]
+	}
+	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- optionID:
+		default:
+		}
+	}
+}

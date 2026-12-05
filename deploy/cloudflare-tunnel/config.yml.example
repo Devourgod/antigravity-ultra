@@ -1,0 +1,16 @@
+# Cloudflare Tunnel (cloudflared) — AGU 单域名公网转发配置示例
+# 使用前请将 <TUNNEL_UUID>、<CREDENTIALS_JSON_PATH> 与 agu.example.com 替换为你的实际值。
+
+tunnel: <TUNNEL_UUID>
+credentials-file: <CREDENTIALS_JSON_PATH>
+
+ingress:
+  # AGU 主入口（已内置 /api/*、SSE 实时流、以及单端口网页预览 /p/ /w/ /b/）
+  - hostname: agu.example.com
+    service: http://127.0.0.1:17890
+    originRequest:
+      noTLSVerify: true
+      # 确保长连接 SSE (/api/projects/*/stream) 不会被误判超时或缓冲
+      keepAliveTimeout: 90s
+      disableChunkedEncoding: false
+  - service: http_status:404

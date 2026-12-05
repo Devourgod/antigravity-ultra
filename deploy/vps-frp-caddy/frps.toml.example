@@ -1,0 +1,6 @@
+# frps 服务端配置示例（部署在公网 VPS 上）
+bindPort = 7000
+
+auth.method = "token"
+# 请替换为高强度随机字符串（与 frpc.toml 保持一致）
+auth.token = "REPLACE_WITH_LONG_RANDOM_TOKEN"

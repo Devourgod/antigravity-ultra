@@ -1,0 +1,16 @@
+.local/
+.worktrees/
+.local-server.log
+bin/
+*.exe
+tmp-*.js
+shot-*.png
+tmp-*.ps1
+.playwright-mcp/
+apps/web/node_modules/
+apps/web/dist/
+*.tsbuildinfo
+.env
+.env.local
+.DS_Store
+Thumbs.db

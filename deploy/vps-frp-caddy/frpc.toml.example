@@ -1,0 +1,17 @@
+# frpc 客户端配置示例（运行在本机 AGU 电脑上）
+serverAddr = "YOUR_VPS_PUBLIC_IP"
+serverPort = 7000
+
+auth.method = "token"
+# 与公网 VPS 上的 frps.toml 保持一致
+auth.token = "REPLACE_WITH_LONG_RANDOM_TOKEN"
+
+transport.tls.enable = true
+
+[[proxies]]
+name = "agu-http"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 17890
+# 仅在公网 VPS 本机回环暴露，由 Caddy 统一接管 HTTPS
+remotePort = 17890

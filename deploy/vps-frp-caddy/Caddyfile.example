@@ -1,0 +1,19 @@
+# Caddy 反向代理配置示例（部署在公网 VPS 上，自动签发 Let's Encrypt HTTPS 证书）
+# 请将 agu.example.com 替换为已解析到本 VPS 公网 IP 的域名。
+
+agu.example.com {
+	# 支持上传较大截图（AGU 单张图片上限 8MB，预留富余）
+	request_body {
+		max_size 25MB
+	}
+
+	reverse_proxy 127.0.0.1:17890 {
+		# 关键：禁用响应缓冲，保证 SSE 实时流 (/api/projects/*/stream) 零延迟推送
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
