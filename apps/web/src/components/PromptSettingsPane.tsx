@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Info, Loader2, RotateCcw, Save } from 'lucide-react';
 import type { PromptsConfig, Settings } from '../types';
 import { api } from '../api';
@@ -166,12 +166,14 @@ export function PromptSettingsPane({
   const defaults = settings?.defaultPrompts || {};
   const savedOverrides = settings?.prompts || {};
 
-  // Sync draft whenever server settings arrive or update
+  const prevServerRef = useRef<PromptsConfig | null>(null);
+
+  // Sync draft when server settings first arrive or update, without clobbering keys the user is actively editing
   useEffect(() => {
     if (!settings) return;
     const defs = settings.defaultPrompts || {};
     const cur = settings.prompts || {};
-    setDraft({
+    const incoming: PromptsConfig = {
       coordinator: cur.coordinator || defs.coordinator || '',
       coordinatorReport: cur.coordinatorReport || defs.coordinatorReport || '',
       sessionWork: cur.sessionWork || defs.sessionWork || '',
@@ -179,6 +181,23 @@ export function PromptSettingsPane({
       memoryCurator: cur.memoryCurator || defs.memoryCurator || '',
       autopilotBuild: cur.autopilotBuild || defs.autopilotBuild || '',
       autopilotReview: cur.autopilotReview || defs.autopilotReview || '',
+    };
+    const prevServer = prevServerRef.current;
+    prevServerRef.current = incoming;
+    if (!prevServer) {
+      setDraft(incoming);
+      return;
+    }
+    setDraft((prev) => {
+      const next: PromptsConfig = { ...prev };
+      for (const it of PROMPT_ITEMS) {
+        const k = it.key;
+        const wasClean = normText(prev[k]) === normText(prevServer[k]);
+        if (wasClean) {
+          next[k] = incoming[k];
+        }
+      }
+      return next;
     });
   }, [settings]);
 

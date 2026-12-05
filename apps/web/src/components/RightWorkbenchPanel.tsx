@@ -177,6 +177,12 @@ export function RightWorkbenchPanel({
   const [newMemPinned, setNewMemPinned] = useState(false);
   const [savingNewMem, setSavingNewMem] = useState(false);
 
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
+  const instructionsOwnerRef = useRef(project.id);
+  const onProjectSavedRef = useRef(onProjectSaved);
+  onProjectSavedRef.current = onProjectSaved;
+
   const refreshContextData = async (pid: string) => {
     const [mems, stats, changes, docList] = await Promise.all([
       api.listMemories(pid),
@@ -185,6 +191,7 @@ export function RightWorkbenchPanel({
       api.listDocs(pid),
     ]);
     swrCache.setContextData(pid, { memories: mems, memStats: stats, memChanges: changes, docs: docList });
+    if (activeProjectIdRef.current !== pid) return;
     setMemories(mems);
     setMemStats(stats);
     setMemChanges(changes);
@@ -192,6 +199,7 @@ export function RightWorkbenchPanel({
   };
 
   useEffect(() => {
+    instructionsOwnerRef.current = project.id;
     setInstructions(project.instructions || '');
     lastSavedInstRef.current = project.instructions || '';
     setInstDirty(false);
@@ -253,29 +261,38 @@ export function RightWorkbenchPanel({
   // 800ms debounced auto-save for project instructions (admin-only)
   useEffect(() => {
     if (!isAdmin) return;
+    if (instructionsOwnerRef.current !== project.id) return;
     if (instructions === lastSavedInstRef.current) {
       setInstDirty(false);
       return;
     }
+    const targetPid = project.id;
+    const textToSave = instructions;
     setInstDirty(true);
     setInstStatus('待保存…');
     if (instTimerRef.current) window.clearTimeout(instTimerRef.current);
     instTimerRef.current = window.setTimeout(async () => {
       try {
-        setInstStatus('保存中…');
-        const updated = await api.updateProject(project.id, { instructions });
-        lastSavedInstRef.current = updated.instructions || '';
-        setInstDirty(false);
-        setInstStatus('已自动保存');
-        onProjectSaved(updated);
+        if (activeProjectIdRef.current === targetPid) {
+          setInstStatus('保存中…');
+        }
+        const updated = await api.updateProject(targetPid, { instructions: textToSave });
+        if (activeProjectIdRef.current === targetPid) {
+          lastSavedInstRef.current = updated.instructions || '';
+          setInstDirty(false);
+          setInstStatus('已自动保存');
+        }
+        onProjectSavedRef.current(updated);
       } catch {
-        setInstStatus('保存失败');
+        if (activeProjectIdRef.current === targetPid) {
+          setInstStatus('保存失败');
+        }
       }
     }, 800);
     return () => {
       if (instTimerRef.current) window.clearTimeout(instTimerRef.current);
     };
-  }, [instructions, project.id, onProjectSaved]);
+  }, [instructions, project.id, isAdmin]);
 
   const handleConsolidate = async () => {
     if (consolidating) return;

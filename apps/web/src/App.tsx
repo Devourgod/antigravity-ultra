@@ -47,6 +47,7 @@ import {
   ViewerModal,
   type ViewerState,
 } from './components/Modals';
+import { setAuthToken } from './api';
 
 function mergeActivityLists(existing: Activity[], incoming: Activity[]): Activity[] {
   const byId = new Map<string, Activity>();
@@ -460,6 +461,14 @@ export default function App() {
   activeThreadRef.current = activeThreadId;
   const currentProjectIdRef = useRef<string | null>(null);
   currentProjectIdRef.current = currentProjectId;
+  const viewerReqIdRef = useRef(0);
+  const splitDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      splitDragCleanupRef.current?.();
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -497,6 +506,26 @@ export default function App() {
         setProjectDetail(null);
         setActiveThreadId(null);
         setThreadDetail(null);
+        setAuthToken('');
+        try {
+          localStorage.removeItem('agu.settings.cache.v1');
+          localStorage.removeItem('agu.project');
+        } catch {
+          // ignore
+        }
+        viewerReqIdRef.current += 1;
+        setViewer(null);
+        setLightboxImage(null);
+        setModal(null);
+        setStudioOverview(null);
+        setSystemStatus(undefined);
+        setCoordStatus(null);
+        setLiveText({});
+        setLiveThought({});
+        setLiveFocus({});
+        setLiveRunHealth({});
+        setThreadDiff(null);
+        setThreadError('');
       } else {
         const scope = me.user?.id || me.user?.username || 'local';
         swrCache.setScope(scope);
@@ -617,6 +646,15 @@ export default function App() {
     setProjectDetail(merged);
     if (d.coordinatorStatus) {
       setCoordStatus(d.coordinatorStatus.busy ? d.coordinatorStatus : null);
+      if (!d.coordinatorStatus.busy && d.coordinatorId) {
+        const cid = d.coordinatorId;
+        setLiveText((prev) => {
+          if (!prev[cid]) return prev;
+          const next = { ...prev };
+          delete next[cid];
+          return next;
+        });
+      }
     }
     swrCache.prefetchTopThreads(d.threads, 3);
   }, []);
@@ -681,6 +719,12 @@ export default function App() {
           return next;
         });
         setLiveThought((prev) => {
+          if (!prev[threadId]) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setLiveFocus((prev) => {
           if (!prev[threadId]) return prev;
           const next = { ...prev };
           delete next[threadId];
@@ -768,6 +812,9 @@ export default function App() {
   }, [authStatus?.authenticated, authStatus?.user?.id, refreshSystem, loadProjects, loadStudio]);
 
   useEffect(() => {
+    viewerReqIdRef.current += 1;
+    setViewer(null);
+    setLightboxImage(null);
     if (!currentProjectId) {
       setProjectDetail(null);
       setActiveThreadId(null);
@@ -819,6 +866,7 @@ export default function App() {
         projectDetail.coordinatorOldestRowId,
         20,
       );
+      if (currentProjectIdRef.current !== targetProjectId) return;
       if (page.messages.length > 0) {
         if (beforeApply) {
           beforeApply();
@@ -844,10 +892,14 @@ export default function App() {
         swrCache.setProjectDetail(targetProjectId, next);
         return next;
       });
+    } catch (err) {
+      if (currentProjectIdRef.current === targetProjectId) {
+        showToast(err instanceof Error ? err.message : '加载历史消息失败');
+      }
     } finally {
       setCoordLoadingOlder(false);
     }
-  }, [projectDetail, coordLoadingOlder]);
+  }, [projectDetail, coordLoadingOlder, showToast]);
 
   const handleLoadOlderThread = useCallback(async (beforeApply?: () => void) => {
     if (
@@ -974,7 +1026,8 @@ export default function App() {
       }
     };
 
-    const handlePing = (ev: MessageEvent) => {
+    const handlePing = (ev: MessageEvent, source: EventSource) => {
+      if (disposed || es !== source) return;
       lastStreamAt = Date.now();
       sseOpen = true;
       setConnected(true);
@@ -988,7 +1041,8 @@ export default function App() {
       }
     };
 
-    const handleEnv = (ev: MessageEvent) => {
+    const handleEnv = (ev: MessageEvent, source: EventSource) => {
+      if (disposed || es !== source) return;
       lastStreamAt = Date.now();
       try {
         const env = JSON.parse(ev.data) as SSEEnvelope;
@@ -1303,9 +1357,9 @@ export default function App() {
         sseOpen = false;
         setConnected(false);
       };
-      nextEs.addEventListener('ping', handlePing);
+      nextEs.addEventListener('ping', (ev) => handlePing(ev as MessageEvent, nextEs));
       for (const et of eventTypes) {
-        nextEs.addEventListener(et, handleEnv);
+        nextEs.addEventListener(et, (ev) => handleEnv(ev as MessageEvent, nextEs));
       }
     };
 
@@ -1448,18 +1502,21 @@ export default function App() {
 
   const handleOpenFile = async (path: string) => {
     if (!currentProjectId) return;
+    const targetPid = currentProjectId;
+    const targetTid = activeThreadId || undefined;
     const cleanTarget = path.trim().replace(/[?#].*$/, '');
     if (/\.(png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i.test(cleanTarget)) {
       const q = new URLSearchParams({ path: cleanTarget });
-      if (activeThreadId) q.set('thread', activeThreadId);
+      if (targetTid) q.set('thread', targetTid);
       if (viewer?.kind === 'file' && viewer.path) q.set('from', viewer.path);
-      const rawUrl = withToken(`/api/projects/${currentProjectId}/file/raw?${q.toString()}`);
+      const rawUrl = withToken(`/api/projects/${targetPid}/file/raw?${q.toString()}`);
       const baseName = cleanTarget.split(/[/\\]/).pop() || cleanTarget;
       setLightboxImage({ url: rawUrl, name: baseName });
       return;
     }
 
-    const fileCacheKey = `file:${currentProjectId}:${activeThreadId || ''}:${path}`;
+    const reqId = ++viewerReqIdRef.current;
+    const fileCacheKey = `file:${targetPid}:${targetTid || ''}:${path}`;
     const buildFilePreview = (resPath: string, resPreviewPath?: string): string | undefined => {
       if (!/\.(html|htm)$/i.test(resPath)) return undefined;
       if (resPreviewPath) {
@@ -1473,7 +1530,7 @@ export default function App() {
         .split('/')
         .map((seg) => encodeURIComponent(seg))
         .join('/');
-      return resolvePreviewUrl(`/p/${currentProjectId}/${encodedPath}`);
+      return resolvePreviewUrl(`/p/${targetPid}/${encodedPath}`);
     };
 
     const cachedFile = swrCache.getFileView(fileCacheKey);
@@ -1487,11 +1544,12 @@ export default function App() {
     }
 
     try {
-      const res = await api.getProjectFile(currentProjectId, path, activeThreadId || undefined);
+      const res = await api.getProjectFile(targetPid, path, targetTid);
+      if (viewerReqIdRef.current !== reqId || currentProjectIdRef.current !== targetPid) return;
       if ((res as { kind?: string }).kind === 'image') {
         const q = new URLSearchParams({ path: res.path });
-        if (activeThreadId) q.set('thread', activeThreadId);
-        const rawUrl = withToken(`/api/projects/${currentProjectId}/file/raw?${q.toString()}`);
+        if (targetTid) q.set('thread', targetTid);
+        const rawUrl = withToken(`/api/projects/${targetPid}/file/raw?${q.toString()}`);
         setLightboxImage({ url: rawUrl, name: res.path.split(/[/\\]/).pop() || res.path });
         return;
       }
@@ -1510,6 +1568,7 @@ export default function App() {
         return { kind: 'file', path: res.path, body: res.body, previewUrl: filePreviewUrl };
       });
     } catch (err) {
+      if (viewerReqIdRef.current !== reqId || currentProjectIdRef.current !== targetPid) return;
       if (cachedFile) return;
       // Fallback: if the clicked filename is actually a published Artifact (e.g. a plan doc not written to disk yet)
       const targetName = path.split(/[/\\]/).pop() || path;
@@ -1521,14 +1580,16 @@ export default function App() {
         return;
       }
       try {
-        const allArts = await api.listArtifacts(currentProjectId);
+        const allArts = await api.listArtifacts(targetPid);
+        if (viewerReqIdRef.current !== reqId || currentProjectIdRef.current !== targetPid) return;
         const matched = allArts.find((a) => a.name === path || a.name === targetName);
         if (matched) {
           void handleOpenArtifact(matched);
           return;
         }
         // Second fallback: check project memory path (e.g. decisions/calibrated-math-model.md)
-        const memRes = await api.getMemoryBody(currentProjectId, path);
+        const memRes = await api.getMemoryBody(targetPid, path);
+        if (viewerReqIdRef.current !== reqId || currentProjectIdRef.current !== targetPid) return;
         if (memRes?.memory) {
           setViewer({
             kind: 'file',
@@ -1543,12 +1604,15 @@ export default function App() {
       } catch {
         // fall through to toast
       }
-      showToast(err instanceof Error ? err.message : '打开文件失败');
+      if (viewerReqIdRef.current === reqId && currentProjectIdRef.current === targetPid) {
+        showToast(err instanceof Error ? err.message : '打开文件失败');
+      }
     }
   };
 
   const handleOpenUrl = useCallback(
     (url: string, title?: string, sameOrigin?: boolean) => {
+      viewerReqIdRef.current += 1;
       let resolved = url.trim();
       let allowSameOrigin = Boolean(sameOrigin);
       if (resolved.startsWith('/p/') || resolved.startsWith('/w/') || resolved.startsWith('/b/') || resolved.startsWith('/g/')) {
@@ -1585,7 +1649,9 @@ export default function App() {
 
   const handleOpenMemory = async (path: string, startEditing = false) => {
     if (!currentProjectId) return;
-    const memKey = `mem:${currentProjectId}:${path}`;
+    const targetPid = currentProjectId;
+    const reqId = ++viewerReqIdRef.current;
+    const memKey = `mem:${targetPid}:${path}`;
     const cached = swrCache.getFileView(memKey);
     if (cached) {
       setViewer({
@@ -1599,7 +1665,7 @@ export default function App() {
       });
     }
     try {
-      const res = await api.getMemoryBody(currentProjectId, path);
+      const res = await api.getMemoryBody(targetPid, path);
       const dispPath = res.memory.path.endsWith('.md') ? res.memory.path : `${res.memory.path}.md`;
       const entry = {
         path: dispPath,
@@ -1609,12 +1675,13 @@ export default function App() {
         memoryMeta: res.memory,
       };
       swrCache.setFileView(memKey, entry);
+      if (viewerReqIdRef.current !== reqId || currentProjectIdRef.current !== targetPid) return;
       setViewer((cur) => {
         if (cached && (!cur || cur.kind !== 'file' || cur.path !== cached.path)) return cur;
         return { kind: 'file', ...entry, startEditing };
       });
     } catch (err) {
-      if (!cached) {
+      if (!cached && viewerReqIdRef.current === reqId && currentProjectIdRef.current === targetPid) {
         showToast(err instanceof Error ? err.message : '打开记忆失败');
       }
     }
@@ -1627,15 +1694,16 @@ export default function App() {
     body: string;
     pinned: boolean;
   }) => {
-    if (!currentProjectId) return;
-    const saved = await api.writeMemory(currentProjectId, {
+    const targetPid = (viewer?.kind === 'file' && viewer.memoryMeta?.projectId) || currentProjectId;
+    if (!targetPid) return;
+    const saved = await api.writeMemory(targetPid, {
       path: input.path,
       title: input.title,
       appliesWhen: input.appliesWhen,
       body: input.body,
       pinned: input.pinned,
     });
-    const memKey = `mem:${currentProjectId}:${input.path}`;
+    const memKey = `mem:${targetPid}:${input.path}`;
     const dispPath = saved.path.endsWith('.md') ? saved.path : `${saved.path}.md`;
     const prevCached = swrCache.getFileView(memKey);
     const entry = {
@@ -1646,14 +1714,17 @@ export default function App() {
       memoryMeta: saved,
     };
     swrCache.setFileView(memKey, entry);
-    setViewer((cur) =>
-      cur && cur.kind === 'file' ? { kind: 'file', ...entry, startEditing: false } : cur,
-    );
-    setContextRefreshTick((n) => n + 1);
+    if (currentProjectIdRef.current === targetPid) {
+      setViewer((cur) =>
+        cur && cur.kind === 'file' ? { kind: 'file', ...entry, startEditing: false } : cur,
+      );
+      setContextRefreshTick((n) => n + 1);
+    }
     showToast(`已保存记忆「${saved.title || saved.path}」`);
   };
 
   const handleOpenMemoryIndex = (mems: Memory[], indexPreview?: string) => {
+    viewerReqIdRef.current += 1;
     const md =
       indexPreview && indexPreview.trim()
         ? `# MEMORY.md\n\n${indexPreview}`
@@ -1898,12 +1969,22 @@ export default function App() {
         onVerify={() => void handleVerify(activeThreadId)}
         onRefreshDiff={() => void loadThreadDiff(activeThreadId)}
         onChooseDecision={async (did, oid) => {
-          await api.chooseDecision(did, oid);
-          void loadThreadDetail(activeThreadId);
+          const targetTid = activeThreadId;
+          try {
+            await api.chooseDecision(did, oid);
+            await loadThreadDetail(targetTid);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '提交选择失败');
+          }
         }}
         onDecidePermission={async (pid, oid) => {
-          await api.decidePermission(pid, oid);
-          void loadThreadDetail(activeThreadId);
+          const targetTid = activeThreadId;
+          try {
+            await api.decidePermission(pid, oid);
+            await loadThreadDetail(targetTid);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '提交授权失败');
+          }
         }}
         onOpenFile={(p) => void handleOpenFile(p)}
         onOpenUrl={handleOpenUrl}
@@ -2033,6 +2114,8 @@ export default function App() {
       const startX = e.clientX;
       setSplitSnapHint('none');
 
+      splitDragCleanupRef.current?.();
+
       const prevCursor = document.body.style.cursor;
       const prevUserSelect = document.body.style.userSelect;
       document.body.style.cursor = 'col-resize';
@@ -2067,12 +2150,19 @@ export default function App() {
         }
       };
 
-      const onUp = () => {
+      const cleanup = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevUserSelect;
+        if (splitDragCleanupRef.current === cleanup) {
+          splitDragCleanupRef.current = null;
+        }
+      };
+
+      const onUp = () => {
+        cleanup();
         setSplitSnapHint(null);
         if (!moved) return;
 
@@ -2089,6 +2179,7 @@ export default function App() {
         }
       };
 
+      splitDragCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
@@ -2146,7 +2237,7 @@ export default function App() {
         onOpenMemory={(path, edit) => void handleOpenMemory(path, Boolean(edit))}
         onOpenMemoryIndex={handleOpenMemoryIndex}
         onProjectSaved={(p) => {
-          void loadProjects(p.id);
+          void loadProjects();
           void loadProjectDetail(p.id);
           void loadStudio();
         }}
@@ -2390,20 +2481,8 @@ export default function App() {
                             <button
                               key={prompt}
                               type="button"
-                              onClick={async () => {
-                                setCoordStatus({
-                                  busy: true,
-                                  phase: 'thinking',
-                                  label: '管家正在理解你的需求…',
-                                  since: new Date().toISOString(),
-                                });
-                                await api.sendProjectMessage(currentProject.id, prompt, [], newOpId());
-                                void loadProjectDetail(currentProject.id);
-                                requestAnimationFrame(() => {
-                                  if (projectBodyRef.current) {
-                                    projectBodyRef.current.scrollTop = projectBodyRef.current.scrollHeight;
-                                  }
-                                });
+                              onClick={() => {
+                                void handleSendCoordinatorMessage(prompt, []).catch(() => {});
                               }}
                               className="px-3 py-1.5 rounded-[8px] text-[12px] text-[#98a2b3] hover:text-[#e6eaf0] bg-[#12161c] hover:bg-[#171c23] border border-[#232a34] transition-colors cursor-pointer"
                             >
@@ -2651,7 +2730,7 @@ export default function App() {
             if (activeThreadId) void loadThreadDetail(activeThreadId);
           }}
           onProjectSaved={(p) => {
-            void loadProjects(p.id);
+            void loadProjects();
             void loadProjectDetail(p.id);
           }}
           onDeleteProject={(p) => void handleDeleteProject(p)}
@@ -2666,7 +2745,6 @@ export default function App() {
           onClose={() => setModal(null)}
           onAuthChanged={async () => {
             await refreshAuth();
-            await loadProjects();
           }}
           onToast={showToast}
         />

@@ -86,7 +86,20 @@ export function AutopilotSection({
   }, []);
 
   useEffect(() => {
-    if (isStudio && !targetProjectId && studioProjects.length > 0) {
+    setShowForm(false);
+    setEditingId(null);
+    setTitle('');
+    setGoal('');
+    setReviewPrompt('');
+  }, [project.id]);
+
+  useEffect(() => {
+    if (!isStudio) return;
+    if (studioProjects.length === 0) {
+      if (targetProjectId) setTargetProjectId('');
+      return;
+    }
+    if (!targetProjectId || !studioProjects.some((p) => p.id === targetProjectId)) {
       setTargetProjectId(studioProjects[0].id);
     }
   }, [isStudio, studioProjects, targetProjectId]);
