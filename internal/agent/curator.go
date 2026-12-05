@@ -123,8 +123,8 @@ func (r *Runtime) applyMemoryOp(ctx context.Context, projectID string, op memory
 	}
 	switch op.Op {
 	case "merge":
-		if op.To == "" || len(op.From) == 0 {
-			return fmt.Errorf("merge 缺少 to 或 from")
+		if op.To == "" || len(op.From) == 0 || strings.TrimSpace(op.Body) == "" {
+			return fmt.Errorf("merge 缺少 to、from 或 body")
 		}
 		pinned := isPinned(op.To)
 		for _, from := range op.From {
@@ -132,11 +132,9 @@ func (r *Runtime) applyMemoryOp(ctx context.Context, projectID string, op memory
 				pinned = true
 			}
 		}
-		if op.Body != "" {
-			if _, err := r.store.WriteMemory(ctx, projectID, op.To, titleOr(op.Title, op.To),
-				op.AppliesWhen, op.Body, r.memorySources(ctx, projectID, append(op.From, op.To)...), "curator", pinned, "ai"); err != nil {
-				return err
-			}
+		if _, err := r.store.WriteMemory(ctx, projectID, op.To, titleOr(op.Title, op.To),
+			op.AppliesWhen, op.Body, r.memorySources(ctx, projectID, append(op.From, op.To)...), "curator", pinned, "ai"); err != nil {
+			return err
 		}
 		for _, from := range op.From {
 			if from == op.To {
@@ -172,7 +170,7 @@ func (r *Runtime) applyMemoryOp(ctx context.Context, projectID string, op memory
 
 func (r *Runtime) memorySources(ctx context.Context, projectID string, paths ...string) string {
 	seen := map[string]bool{}
-	var out []string
+	out := []string{}
 	for _, path := range paths {
 		_, v, err := r.store.MemoryByPath(ctx, projectID, path)
 		if err != nil || v == nil {
@@ -218,6 +216,20 @@ func (r *Runtime) handleConsolidateJob(job domain.Job) {
 		if rec := recover(); rec != nil {
 			_ = r.store.FailJob(r.ctx, job.ID, "内部异常")
 		}
+	}()
+	r.mu.Lock()
+	if r.memBusy[job.Ref] {
+		r.mu.Unlock()
+		_ = r.store.CompleteJob(r.ctx, job.ID)
+		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "consolidate", job.Ref, map[string]any{}, 2*time.Second)
+		return
+	}
+	r.memBusy[job.Ref] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.memBusy, job.Ref)
+		r.mu.Unlock()
 	}()
 	if err := r.runConsolidation(r.ctx, job.Ref); err != nil {
 		_ = r.store.FailJob(r.ctx, job.ID, err.Error())

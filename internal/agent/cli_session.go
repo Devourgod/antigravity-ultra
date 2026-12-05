@@ -168,6 +168,7 @@ type RunHealth struct {
 type activeSessionRun struct {
 	cancel                 context.CancelFunc
 	watchdog               *activityWatchdog
+	procMu                 sync.Mutex
 	acpClient              *acp.Client
 	sessionID              string
 	permChans              map[string]chan string
@@ -177,6 +178,33 @@ type activeSessionRun struct {
 	healthMu       sync.Mutex
 	runningTools   map[string]runningToolInfo
 	reportedToolID string
+}
+
+func (run *activeSessionRun) setClient(c *acp.Client) {
+	if run == nil {
+		return
+	}
+	run.procMu.Lock()
+	run.acpClient = c
+	run.procMu.Unlock()
+}
+
+func (run *activeSessionRun) setSessionID(sid string) {
+	if run == nil {
+		return
+	}
+	run.procMu.Lock()
+	run.sessionID = sid
+	run.procMu.Unlock()
+}
+
+func (run *activeSessionRun) getClientSession() (*acp.Client, string) {
+	if run == nil {
+		return nil, ""
+	}
+	run.procMu.Lock()
+	defer run.procMu.Unlock()
+	return run.acpClient, run.sessionID
 }
 
 func (run *activeSessionRun) trackTool(id, title, kind, status string) (changed bool, oldest *runningToolInfo) {
@@ -264,8 +292,8 @@ func (r *Runtime) cancelActiveRun(run *activeSessionRun) {
 	if run == nil {
 		return
 	}
-	if run.acpClient != nil && run.sessionID != "" {
-		_ = run.acpClient.Cancel(run.sessionID)
+	if c, sid := run.getClientSession(); c != nil && sid != "" {
+		_ = c.Cancel(sid)
 		go func() {
 			if run.doneCh != nil {
 				select {
@@ -296,7 +324,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 	if err != nil {
 		return false, false, err
 	}
-	if t.Resolution == domain.ResolutionResolved {
+	if t.Resolution == domain.ResolutionResolved || t.Status == domain.StatusCancelled {
 		return false, false, nil
 	}
 	project, err := r.store.GetProject(ctx, t.ProjectID)
@@ -368,6 +396,20 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 		watchdog.Cancel()
 		r.unregisterRun(t.ID)
 	}()
+
+	// Honor any CancelThread / InterruptThread that arrived during startup before registerRun.
+	r.mu.Lock()
+	earlyCancel := r.cancelPending[t.ID]
+	earlyInterrupt := r.interruptPending[t.ID]
+	r.mu.Unlock()
+	if earlyCancel {
+		_ = r.store.FinishTurn(ctx, turn.ID, "cancelled", 0, 0)
+		return false, false, nil
+	}
+	if earlyInterrupt {
+		_ = r.store.FinishTurn(ctx, turn.ID, "cancelled", 0, 0)
+		return true, true, nil
+	}
 
 	artSnapBefore := r.threadArtifactSnapshot(ctx, t.ProjectID, t.ID)
 
@@ -639,6 +681,7 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 	segs := newTurnSegmentBuffer(turn.StartedAt)
 	var seenToolMu sync.Mutex
 	seenTools := map[string]bool{}
+	var stderrMu sync.Mutex
 	var stderrTail []string
 	var activeTurn atomic.Bool
 
@@ -780,10 +823,12 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		OnStderr: func(line string) {
 			if strings.TrimSpace(line) != "" {
 				run.watchdog.Touch()
+				stderrMu.Lock()
 				stderrTail = append(stderrTail, line)
 				if len(stderrTail) > 12 {
 					stderrTail = stderrTail[len(stderrTail)-12:]
 				}
+				stderrMu.Unlock()
 			}
 		},
 	}
@@ -797,10 +842,13 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		return acpTurnResult{}, fmt.Errorf("启动 %s 失败: %w", engineName, err)
 	}
 	defer client.Close()
-	run.acpClient = client
+	run.setClient(client)
 
 	if err := client.Initialize(ctx); err != nil {
-		return acpTurnResult{}, fmt.Errorf("ACP 握手失败: %w (stderr: %s)", err, clip(strings.Join(stderrTail, "\n"), 300))
+		stderrMu.Lock()
+		tailCopy := strings.Join(stderrTail, "\n")
+		stderrMu.Unlock()
+		return acpTurnResult{}, fmt.Errorf("ACP 握手失败: %w (stderr: %s)", err, clip(tailCopy, 300))
 	}
 
 	mcps := r.buildMCPServers(project.ID, t)
@@ -824,7 +872,7 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		}
 		_ = r.store.SetCLISessionID(ctx, t.ID, sessionID)
 	}
-	run.sessionID = sessionID
+	run.setSessionID(sessionID)
 
 	// Apply ACP session mode & model for Antigravity ACP (best-effort if supported).
 	if engine == "agy" {
@@ -856,13 +904,15 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 	var fileLines []string
 	for _, a := range userAtts {
 		if a.IsImage {
-			if data, err := os.ReadFile(a.Path); err == nil && len(data) <= 8<<20 {
-				imgBlocks = append(imgBlocks, acp.ContentBlock{
-					Type:     "image",
-					Data:     base64.StdEncoding.EncodeToString(data),
-					MimeType: a.Mime,
-				})
-				continue
+			if st, serr := os.Stat(a.Path); serr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8<<20 {
+				if data, err := os.ReadFile(a.Path); err == nil && len(data) <= 8<<20 {
+					imgBlocks = append(imgBlocks, acp.ContentBlock{
+						Type:     "image",
+						Data:     base64.StdEncoding.EncodeToString(data),
+						MimeType: a.Mime,
+					})
+					continue
+				}
 			}
 		}
 		name := strings.TrimSpace(a.Attachment.Name)
@@ -1008,6 +1058,14 @@ func (r *Runtime) handleACPPermission(ctx context.Context, t domain.Thread, dir 
 		if (req.Kind == "read" || req.Kind == "search" || req.Kind == "thought") && allowID != "" {
 			return acp.PermissionResponse{OptionID: allowID}
 		}
+	}
+
+	// Unattended Autopilot runs must never stall overnight waiting on a human permission card.
+	if isAutopilotThreadTitle(t.Title) {
+		if rej := pickByKind("reject_once", "reject_always"); rej != "" {
+			return acp.PermissionResponse{OptionID: rej}
+		}
+		return acp.PermissionResponse{Cancelled: true}
 	}
 
 	// Pause and surface a crisp Permission Card in the workbench!
@@ -1418,9 +1476,9 @@ func (r *Runtime) runMockACPTurn(ctx context.Context, t domain.Thread, turn doma
 	if strings.TrimSpace(t.CLISessionID) == "" {
 		sid := "mock_acp_" + turn.ID
 		_ = r.store.SetCLISessionID(ctx, t.ID, sid)
-		run.sessionID = sid
+		run.setSessionID(sid)
 	} else {
-		run.sessionID = t.CLISessionID
+		run.setSessionID(t.CLISessionID)
 	}
 	lastUser := ""
 	if msgs, _ := r.store.ListMessages(ctx, t.ID, 10); len(msgs) > 0 {

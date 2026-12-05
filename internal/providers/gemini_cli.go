@@ -107,6 +107,7 @@ func (g *GeminiCLI) Stream(ctx context.Context, req Request, onDelta func(Delta)
 	args = append(args, "-p", promptFlag)
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Env = BuildCLIEnv(g.authMode, g.apiKey)
 	cmd.Stdin = strings.NewReader(buildCLICoordinatorInput(req))
 

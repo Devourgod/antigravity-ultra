@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // MCPServerSpec describes a stdio MCP server passed to the ACP agent in session/new.
@@ -82,15 +83,19 @@ type Handler struct {
 }
 
 type Client struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	writeMu sync.Mutex
+	cmd      *exec.Cmd
+	procGrp  *processGroup
+	stdin    io.WriteCloser
+	stdout   io.ReadCloser
+	writeMu  sync.Mutex
+	stderrWG sync.WaitGroup
 
 	handler Handler
 	nextID  atomic.Int64
 
 	pendingMu sync.Mutex
 	pending   map[string]chan rpcMessage
+	closed    bool
 
 	internalTools map[string]string // toolCallId -> "update_steps" | "update_focus" | "focus_emitted"
 
@@ -142,14 +147,21 @@ func Start(ctx context.Context, bin string, args []string, cwd string, env []str
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	pg := attachProcessGroup(cmd)
 	c := &Client{
 		cmd:     cmd,
+		procGrp: pg,
 		stdin:   stdin,
+		stdout:  stdout,
 		handler: h,
 		pending: map[string]chan rpcMessage{},
 		done:    make(chan struct{}),
 	}
-	go c.readStderr(stderr)
+	c.stderrWG.Add(1)
+	go func() {
+		defer c.stderrWG.Done()
+		c.readStderr(stderr)
+	}()
 	go c.readLoop(ctx, stdout)
 	return c, nil
 }
@@ -195,16 +207,36 @@ func (c *Client) readLoop(ctx context.Context, r io.Reader) {
 		}
 	}
 	c.err = sc.Err()
+	if c.err != nil {
+		// Scanner failed (e.g. >16MB single line); terminate process tree before Wait() to avoid deadlock.
+		c.killTree()
+	}
+	// Go's StderrPipe contract requires finishing stderr reads before calling cmd.Wait().
+	c.stderrWG.Wait()
 	waitErr := c.cmd.Wait()
+	if c.procGrp != nil {
+		c.procGrp.Release()
+	}
 	if c.err == nil {
 		c.err = waitErr
 	}
 	c.failAllPending()
 }
 
+func (c *Client) killTree() {
+	if c.procGrp != nil {
+		c.procGrp.Kill()
+		return
+	}
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+}
+
 func (c *Client) failAllPending() {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
+	c.closed = true
 	for k, ch := range c.pending {
 		delete(c.pending, k)
 		close(ch)
@@ -308,7 +340,11 @@ func (c *Client) handleNativeToolUpdate(raw json.RawMessage) bool {
 	// 1. Native `update_steps` -> AGU plan checklist (OnPlan)
 	if name == "update_steps" || tracked == "update_steps" {
 		if p.ToolCallID != "" {
-			c.internalTools[p.ToolCallID] = "update_steps"
+			if st := normalizeToolStatus(p.Status); st == "done" || st == "error" {
+				delete(c.internalTools, p.ToolCallID)
+			} else {
+				c.internalTools[p.ToolCallID] = "update_steps"
+			}
 		}
 		if len(p.RawInput) > 0 && string(p.RawInput) != "null" && c.handler.OnPlan != nil {
 			var in struct {
@@ -350,7 +386,11 @@ func (c *Client) handleNativeToolUpdate(raw json.RawMessage) bool {
 	// 2. Native `update_focus` -> live focus status line (OnFocus)
 	if name == "update_focus" || tracked == "update_focus" {
 		if p.ToolCallID != "" {
-			c.internalTools[p.ToolCallID] = "update_focus"
+			if st := normalizeToolStatus(p.Status); st == "done" || st == "error" {
+				delete(c.internalTools, p.ToolCallID)
+			} else {
+				c.internalTools[p.ToolCallID] = "update_focus"
+			}
 		}
 		if len(p.RawInput) > 0 && string(p.RawInput) != "null" && c.handler.OnFocus != nil {
 			var in struct {
@@ -759,11 +799,22 @@ func (c *Client) Cancel(sessionID string) error {
 
 func (c *Client) Close() error {
 	_ = c.stdin.Close()
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
+	c.killTree()
+	select {
+	case <-c.done:
+		return c.err
+	case <-time.After(3 * time.Second):
+		// Defensive fallback if an orphaned grandchild kept stdout open across OS boundaries.
+		if c.stdout != nil {
+			_ = c.stdout.Close()
+		}
+		select {
+		case <-c.done:
+		case <-time.After(1 * time.Second):
+			c.failAllPending()
+		}
+		return c.err
 	}
-	<-c.done
-	return c.err
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -776,6 +827,10 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	}
 	ch := make(chan rpcMessage, 1)
 	c.pendingMu.Lock()
+	if c.closed {
+		c.pendingMu.Unlock()
+		return nil, errors.New("acp 连接已关闭")
+	}
 	c.pending[key] = ch
 	c.pendingMu.Unlock()
 
@@ -797,6 +852,14 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 		delete(c.pending, key)
 		c.pendingMu.Unlock()
 		return nil, ctx.Err()
+	case <-c.done:
+		c.pendingMu.Lock()
+		delete(c.pending, key)
+		c.pendingMu.Unlock()
+		if c.err != nil {
+			return nil, fmt.Errorf("acp 进程已退出: %w", c.err)
+		}
+		return nil, errors.New("acp 连接已关闭")
 	case msg, ok := <-ch:
 		if !ok {
 			if c.err != nil {

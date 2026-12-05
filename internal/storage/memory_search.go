@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
@@ -385,7 +386,8 @@ func (s *Store) PromoteMemoryToGlobal(ctx context.Context, srcProjectID, srcPath
 	if pinnedOverride != nil {
 		pinned = *pinnedOverride
 	}
-	srcRef := `["project:` + srcProjectID + `:` + m.Path + `"]`
+	srcBytes, _ := json.Marshal([]string{"project:" + srcProjectID + ":" + m.Path})
+	srcRef := string(srcBytes)
 	return s.WriteMemory(ctx, domain.StudioProjectID, targetPath, m.Title, m.AppliesWhen, v.Body, srcRef, "user", pinned, "user")
 }
 

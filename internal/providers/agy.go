@@ -117,18 +117,23 @@ type Agy struct {
 	poolMu sync.Mutex
 	idle   []*agySlot
 	inUse  int
-	notify chan struct{}
-	closed bool
+	notify      chan struct{}
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 }
 
 const defaultAgyPoolSize = 4
 
 func NewAgy(binary, defaultModel string) *Agy {
+	cctx, ccancel := context.WithCancel(context.Background())
 	a := &Agy{
 		binary:       strings.TrimSpace(binary),
 		defaultModel: strings.TrimSpace(defaultModel),
 		maxSlots:     defaultAgyPoolSize,
 		notify:       make(chan struct{}),
+		closeCtx:     cctx,
+		closeCancel:  ccancel,
 	}
 	// Pre-warm Slot 0 asynchronously so the very first coordinator / session lead turn is fast.
 	go a.warmup()
@@ -145,6 +150,9 @@ func (a *Agy) broadcastLocked() {
 }
 
 func (a *Agy) Close() error {
+	if a.closeCancel != nil {
+		a.closeCancel()
+	}
 	a.poolMu.Lock()
 	a.closed = true
 	toClose := a.idle
@@ -162,7 +170,11 @@ func (a *Agy) nextID() string {
 }
 
 func (a *Agy) warmup() {
-	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	baseCtx := a.closeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 35*time.Second)
 	defer cancel()
 	slot, err := a.acquireSlot(ctx)
 	if err != nil {
@@ -193,10 +205,10 @@ func (a *Agy) startSlot(ctx context.Context) (*agySlot, error) {
 		OnTextDelta: func(delta string) {
 			slot.deltaMu.Lock()
 			fn := slot.onText
-			slot.deltaMu.Unlock()
 			if fn != nil {
 				fn(delta)
 			}
+			slot.deltaMu.Unlock()
 		},
 		OnPermission: func(_ context.Context, _ acp.PermissionRequest) acp.PermissionResponse {
 			// Coordinator and Session Lead never execute local file/shell tools directly.
@@ -291,15 +303,36 @@ func (a *Agy) releaseSlot(slot *agySlot, healthy bool) {
 	}
 }
 
+func (a *Agy) isClosed() bool {
+	a.poolMu.Lock()
+	defer a.poolMu.Unlock()
+	return a.closed
+}
+
 func (a *Agy) Stream(ctx context.Context, req Request, onDelta func(Delta)) (Result, error) {
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = a.defaultModel
 	}
 
-	if res, err := a.streamWarmACP(ctx, model, req, onDelta); err == nil {
+	emitted := false
+	wrappedDelta := onDelta
+	if onDelta != nil {
+		wrappedDelta = func(d Delta) {
+			if d.Text != "" || d.Reasoning != "" {
+				emitted = true
+			}
+			onDelta(d)
+		}
+	}
+
+	if res, err := a.streamWarmACP(ctx, model, req, wrappedDelta); err == nil {
 		return res, nil
 	} else {
+		// Do not spawn a fallback oneshot CLI if cancelled, shutting down, or partial text was already streamed.
+		if ctx.Err() != nil || a.isClosed() || emitted {
+			return Result{}, err
+		}
 		log.Printf("agy warm acp fallback to oneshot: %v", err)
 	}
 	return a.streamOneshot(ctx, model, req, onDelta)
@@ -312,6 +345,9 @@ func (a *Agy) streamWarmACP(ctx context.Context, model string, req Request, onDe
 	}
 	healthy := false
 	defer func() {
+		slot.deltaMu.Lock()
+		slot.onText = nil
+		slot.deltaMu.Unlock()
 		a.releaseSlot(slot, healthy)
 	}()
 
@@ -348,12 +384,17 @@ func (a *Agy) streamWarmACP(ctx context.Context, model string, req Request, onDe
 	}
 	healthy = true
 
+	// Detach callback under lock before reading textBuf so trailing chunks cannot race.
+	slot.deltaMu.Lock()
+	slot.onText = nil
+	full := strings.TrimSpace(textBuf.String())
+	slot.deltaMu.Unlock()
+
 	u := Usage{
 		PromptTokens:     res.PromptTokens,
 		CompletionTokens: res.CompletionTokens,
 		TotalTokens:      res.PromptTokens + res.CompletionTokens,
 	}
-	full := strings.TrimSpace(textBuf.String())
 	if expectTool {
 		if tcs, ok := parseCLIToolCalls(full, a.nextID); ok {
 			return Result{ToolCalls: tcs, Usage: u}, nil
@@ -409,10 +450,29 @@ func (a *Agy) streamOneshot(ctx context.Context, model string, req Request, onDe
 		}
 	}
 
-	promptText := buildCLICoordinatorInput(req)
-	args = append(args, "-p", promptText)
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bin, args...)
+	promptText := buildCLICoordinatorInput(req)
+	workDir, dirErr := os.MkdirTemp("", "agu-agy-oneshot-*")
+	if dirErr == nil {
+		defer os.RemoveAll(workDir)
+	}
+
+	var cmd *exec.Cmd
+	if len(promptText) > 24000 {
+		// Pass large prompts via stdin to avoid Windows 32KB CreateProcess command-line limits.
+		args = append(args, "-p", "请根据标准输入中的完整指令直接给出回复，不要调用任何本地工具。")
+		cmd = exec.CommandContext(runCtx, bin, args...)
+		cmd.Stdin = strings.NewReader(promptText)
+	} else {
+		args = append(args, "-p", promptText)
+		cmd = exec.CommandContext(runCtx, bin, args...)
+	}
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.WaitDelay = 3 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

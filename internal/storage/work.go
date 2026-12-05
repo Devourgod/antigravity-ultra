@@ -46,8 +46,8 @@ func (s *Store) PublishArtifact(ctx context.Context, projectID, threadID, kind, 
 			a.Name = name
 			a.CurrentVersion = version
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE artifacts SET current_version = ?, thread_id = ?, updated_at = ? WHERE id = ?`,
-				version, threadID, now(), existingID); err != nil {
+				`UPDATE artifacts SET current_version = ?, thread_id = ?, kind = ?, updated_at = ? WHERE id = ?`,
+				version, threadID, kind, now(), existingID); err != nil {
 				return err
 			}
 		}
@@ -312,6 +312,10 @@ func (s *Store) LeaseJobs(ctx context.Context, limit int) ([]domain.Job, error) 
 			}
 			jobs = append(jobs, j)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
@@ -337,6 +341,23 @@ func (s *Store) HasPendingJob(ctx context.Context, projectID, kind, ref string) 
 		`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND ref = ? AND state IN ('pending','running')`,
 		projectID, kind, ref).Scan(&n)
 	return n > 0, err
+}
+
+// HasQueuedPendingJob returns true only when an unstarted ('pending') job is already waiting,
+// allowing one coalesced follow-up job to be queued while an active ('running') job executes.
+func (s *Store) HasQueuedPendingJob(ctx context.Context, projectID, kind, ref string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM jobs WHERE project_id = ? AND kind = ? AND ref = ? AND state = 'pending'`,
+		projectID, kind, ref).Scan(&n)
+	return n > 0, err
+}
+
+// DeletePendingSessionJobs clears queued session jobs for a cancelled or discarded thread.
+func (s *Store) DeletePendingSessionJobs(ctx context.Context, threadID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM jobs WHERE kind = 'session' AND ref = ? AND state = 'pending'`, threadID)
+	return err
 }
 
 func (s *Store) FailJob(ctx context.Context, id string, cause string) error {

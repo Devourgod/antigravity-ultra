@@ -44,11 +44,14 @@ type Runtime struct {
 	apMu   sync.Mutex
 	wg     sync.WaitGroup
 
-	mu              sync.Mutex
-	running         map[string]bool
-	coordBusy       map[string]bool
-	memBusy         map[string]bool
-	coordState      map[string]CoordinatorState
+	mu               sync.Mutex
+	running          map[string]bool
+	followupPending  map[string]bool
+	cancelPending    map[string]bool
+	interruptPending map[string]bool
+	coordBusy        map[string]bool
+	memBusy          map[string]bool
+	coordState       map[string]CoordinatorState
 	activeRuns       map[string]*activeSessionRun
 	lastConsolidate  map[string]time.Time
 	modelsCache      []providers.ModelOption
@@ -59,20 +62,23 @@ type Runtime struct {
 func New(store *storage.Store, cfg config.Config, prov providers.Provider, hub *bus.Hub) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Runtime{
-		store:           store,
-		cfg:             cfg,
-		prov:            prov,
-		hub:             hub,
-		ctx:             ctx,
-		cancel:          cancel,
-		wake:            make(chan struct{}, 1),
-		apWake:          make(chan struct{}, 1),
-		running:         map[string]bool{},
-		coordBusy:       map[string]bool{},
-		memBusy:         map[string]bool{},
-		coordState:      map[string]CoordinatorState{},
-		activeRuns:      map[string]*activeSessionRun{},
-		lastConsolidate: map[string]time.Time{},
+		store:            store,
+		cfg:              cfg,
+		prov:             prov,
+		hub:              hub,
+		ctx:              ctx,
+		cancel:           cancel,
+		wake:             make(chan struct{}, 1),
+		apWake:           make(chan struct{}, 1),
+		running:          map[string]bool{},
+		followupPending:  map[string]bool{},
+		cancelPending:    map[string]bool{},
+		interruptPending: map[string]bool{},
+		coordBusy:        map[string]bool{},
+		memBusy:          map[string]bool{},
+		coordState:       map[string]CoordinatorState{},
+		activeRuns:       map[string]*activeSessionRun{},
+		lastConsolidate:  map[string]time.Time{},
 	}
 }
 
@@ -319,6 +325,9 @@ func (r *Runtime) Start() error {
 			if seen[t.ID] {
 				continue
 			}
+			if has, _ := r.store.HasPendingJob(r.ctx, t.ProjectID, "session", t.ID); has {
+				continue
+			}
 			_ = r.store.EnqueueJob(r.ctx, t.ProjectID, "session", t.ID, map[string]any{}, time.Second)
 		}
 	}
@@ -504,6 +513,11 @@ func (r *Runtime) handleSessionJob(job domain.Job) {
 
 	r.mu.Lock()
 	if r.running[threadID] {
+		// Preserve queued Retry/Decide/follow-up intent instead of silently dropping the job.
+		r.followupPending[threadID] = true
+		if payload.Interrupted {
+			r.interruptPending[threadID] = true
+		}
 		r.mu.Unlock()
 		_ = r.store.CompleteJob(r.ctx, job.ID)
 		return
@@ -518,13 +532,29 @@ func (r *Runtime) handleSessionJob(job domain.Job) {
 		return
 	}
 	r.running[threadID] = true
+	delete(r.followupPending, threadID)
+	delete(r.cancelPending, threadID)
+	delete(r.interruptPending, threadID)
 	r.mu.Unlock()
 
 	requeue, nextInterrupted, err := r.runSession(r.ctx, threadID, payload.Interrupted, payload.Recovered)
 
 	r.mu.Lock()
+	pendingFollowup := r.followupPending[threadID]
+	pendingInterrupt := r.interruptPending[threadID]
+	wasCancelled := r.cancelPending[threadID]
 	delete(r.running, threadID)
+	delete(r.followupPending, threadID)
+	delete(r.cancelPending, threadID)
+	delete(r.interruptPending, threadID)
 	r.mu.Unlock()
+
+	if !wasCancelled && (pendingFollowup || pendingInterrupt) {
+		requeue = true
+		if pendingInterrupt {
+			nextInterrupted = true
+		}
+	}
 
 	if err != nil {
 		log.Printf("session %s: %v", threadID, err)
@@ -606,7 +636,9 @@ func (r *Runtime) submitMessageWithRefs(ctx context.Context, projectID, threadID
 			Since: time.Now().UTC(),
 		})
 		delay := time.Duration(r.Config().Coordinator.BatchWindowMS) * time.Millisecond
-		if has, _ := r.store.HasPendingJob(ctx, projectID, "coordinator", projectID); !has {
+		// Check only 'pending' jobs (not 'running') so messages sent while the coordinator
+		// is currently thinking queue a follow-up turn instead of being silently dropped.
+		if has, _ := r.store.HasQueuedPendingJob(ctx, projectID, "coordinator", projectID); !has {
 			_ = r.store.EnqueueJob(ctx, projectID, "coordinator", projectID, map[string]any{}, delay)
 		}
 		r.Wake()
@@ -622,6 +654,12 @@ func (r *Runtime) submitMessageWithRefs(ctx context.Context, projectID, threadID
 	r.mu.Lock()
 	busy := r.running[target.ID]
 	run := r.activeRuns[target.ID]
+	if busy {
+		r.followupPending[target.ID] = true
+		if interrupt {
+			r.interruptPending[target.ID] = true
+		}
+	}
 	r.mu.Unlock()
 	if !busy {
 		ev, _ := r.store.SetThreadStatus(ctx, target.ID, domain.StatusQueued)
@@ -740,12 +778,18 @@ func (r *Runtime) DecidePermission(ctx context.Context, permissionID, optionID s
 
 func (r *Runtime) CancelThread(ctx context.Context, threadID string) error {
 	r.mu.Lock()
+	if r.running[threadID] {
+		r.cancelPending[threadID] = true
+		delete(r.followupPending, threadID)
+		delete(r.interruptPending, threadID)
+	}
 	run := r.activeRuns[threadID]
 	r.mu.Unlock()
 	if run != nil {
 		run.interruptedForFollowup.Store(false)
 		r.cancelActiveRun(run)
 	}
+	_ = r.store.DeletePendingSessionJobs(ctx, threadID)
 	_ = r.store.CancelPendingPermissions(ctx, threadID)
 	_ = r.store.FinishRunningActivities(ctx, threadID, "error")
 	ev, err := r.store.SetThreadStatus(ctx, threadID, domain.StatusCancelled)
@@ -763,6 +807,10 @@ func (r *Runtime) InterruptThread(ctx context.Context, threadID string) error {
 	r.mu.Lock()
 	busy := r.running[threadID]
 	run := r.activeRuns[threadID]
+	if busy {
+		r.followupPending[threadID] = true
+		r.interruptPending[threadID] = true
+	}
 	r.mu.Unlock()
 	if !busy {
 		return r.RetryThread(ctx, threadID)
@@ -813,14 +861,22 @@ func (r *Runtime) ReopenThread(ctx context.Context, threadID string) error {
 // DeleteProject stops any in-flight sessions belonging to the project and removes its
 // workbench metadata (threads, messages, artifacts, memories, jobs) without touching files on disk.
 func (r *Runtime) DeleteProject(ctx context.Context, projectID string) error {
+	r.apMu.Lock()
+	defer r.apMu.Unlock()
+
 	if threads, err := r.store.ListThreads(ctx, projectID, true); err == nil {
 		for _, th := range threads {
 			r.mu.Lock()
+			if r.running[th.ID] {
+				r.cancelPending[th.ID] = true
+				delete(r.followupPending, th.ID)
+				delete(r.interruptPending, th.ID)
+			}
 			run := r.activeRuns[th.ID]
 			r.mu.Unlock()
 			if run != nil {
-				if run.acpClient != nil && run.sessionID != "" {
-					_ = run.acpClient.Cancel(run.sessionID)
+				if c, sid := run.getClientSession(); c != nil && sid != "" {
+					_ = c.Cancel(sid)
 				}
 				if run.cancel != nil {
 					run.cancel()
@@ -831,7 +887,18 @@ func (r *Runtime) DeleteProject(ctx context.Context, projectID string) error {
 	r.mu.Lock()
 	delete(r.coordState, projectID)
 	r.mu.Unlock()
-	return r.store.DeleteProject(ctx, projectID)
+	if err := r.store.DeleteProject(ctx, projectID); err != nil {
+		return err
+	}
+	// Clean up project-scoped artifact and upload blobs from AGU's data dir (never touches project.Root).
+	cfg := r.Config()
+	if strings.TrimSpace(cfg.Server.ArtifactDir) != "" && projectID != "" {
+		_ = os.RemoveAll(filepath.Join(cfg.Server.ArtifactDir, projectID))
+	}
+	if strings.TrimSpace(cfg.Server.UploadDir) != "" && projectID != "" {
+		_ = os.RemoveAll(filepath.Join(cfg.Server.UploadDir, projectID))
+	}
+	return nil
 }
 
 func detectArtifactKind(name, ext string) string {
@@ -1069,7 +1136,7 @@ func (r *Runtime) toProviderMessage(ctx context.Context, m domain.Message) provi
 	var fileNotes []string
 	for _, a := range atts {
 		u, err := r.store.GetUpload(ctx, a.ID)
-		if err != nil {
+		if err != nil || u.ProjectID != m.ProjectID {
 			continue
 		}
 		abs := filepath.Join(uploadDir, filepath.FromSlash(u.Path))
@@ -1081,10 +1148,12 @@ func (r *Runtime) toProviderMessage(ctx context.Context, m domain.Message) provi
 			mime = "application/octet-stream"
 		}
 		if isInlineImageMime(mime) {
-			if data, err := os.ReadFile(abs); err == nil && len(data) <= 8<<20 {
-				url := fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(data))
-				parts = append(parts, providers.ContentPart{Type: "image_url", ImageURL: &providers.ImageURL{URL: url}})
-				continue
+			if st, serr := os.Stat(abs); serr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8<<20 {
+				if data, err := os.ReadFile(abs); err == nil && len(data) <= 8<<20 {
+					url := fmt.Sprintf("data:%s;base64,%s", mime, base64.StdEncoding.EncodeToString(data))
+					parts = append(parts, providers.ContentPart{Type: "image_url", ImageURL: &providers.ImageURL{URL: url}})
+					continue
+				}
 			}
 		}
 		name := strings.TrimSpace(u.Name)
