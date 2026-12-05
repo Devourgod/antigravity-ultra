@@ -236,6 +236,12 @@ export function SettingsModal({
   const [projInstr, setProjInstr] = useState(project?.instructions || '');
   const [instrStatus, setInstrStatus] = useState('');
   const instrTimerRef = useRef<number | null>(null);
+  const consolidateTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const activeProjectIdRef = useRef(project?.id || '');
+  activeProjectIdRef.current = project?.id || '';
+  const onModelsLoadedRef = useRef(onModelsLoaded);
+  onModelsLoadedRef.current = onModelsLoaded;
   const [memories, setMemories] = useState<Memory[]>([]);
   const [consolidating, setConsolidating] = useState(false);
 
@@ -244,13 +250,21 @@ export function SettingsModal({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (instrTimerRef.current) window.clearTimeout(instrTimerRef.current);
+      if (consolidateTimerRef.current) window.clearTimeout(consolidateTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      if (instrTimerRef.current) window.clearTimeout(instrTimerRef.current);
     };
   }, [onClose]);
 
@@ -258,20 +272,26 @@ export function SettingsModal({
     const clipped = val.length > 16000 ? val.slice(0, 16000) : val;
     setProjInstr(clipped);
     if (!project) return;
+    const targetPid = project.id;
     setInstrStatus('自动保存中…');
     if (instrTimerRef.current) window.clearTimeout(instrTimerRef.current);
     instrTimerRef.current = window.setTimeout(async () => {
       try {
-        const saved = await api.updateProject(project.id, { instructions: clipped });
+        const saved = await api.updateProject(targetPid, { instructions: clipped });
         onProjectSaved?.(saved);
-        setInstrStatus('已自动保存');
+        if (mountedRef.current && activeProjectIdRef.current === targetPid) {
+          setInstrStatus('已自动保存');
+        }
       } catch {
-        setInstrStatus('自动保存失败，请点击保存');
+        if (mountedRef.current && activeProjectIdRef.current === targetPid) {
+          setInstrStatus('自动保存失败，请点击保存');
+        }
       }
     }, 800);
   };
 
-  // Progressive stale-while-revalidate loading: open settings immediately (0ms) and refresh models asynchronously
+  // Progressive stale-while-revalidate loading: fetch global settings/status/models once on mount
+  // so background project SSE refreshes never wipe unsaved engine or prompt edits.
   useEffect(() => {
     let active = true;
     void api
@@ -298,24 +318,34 @@ export function SettingsModal({
       .then((ms) => {
         if (!active) return;
         setModels(ms);
-        onModelsLoaded?.(ms);
+        onModelsLoadedRef.current?.(ms);
       })
       .catch(() => {})
       .finally(() => {
         if (active) setModelsLoading(false);
       });
-    if (project) {
-      void api
-        .listMemories(project.id)
-        .then((list) => {
-          if (active) setMemories(list);
-        })
-        .catch(() => {});
-    }
     return () => {
       active = false;
     };
-  }, [project]);
+  }, []);
+
+  useEffect(() => {
+    if (!project?.id) {
+      setMemories([]);
+      return;
+    }
+    let active = true;
+    const targetPid = project.id;
+    void api
+      .listMemories(targetPid)
+      .then((list) => {
+        if (active) setMemories(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [project?.id]);
 
   const refreshModelsLive = async () => {
     setModelsLoading(true);
@@ -834,12 +864,28 @@ export function SettingsModal({
                       type="button"
                       disabled={consolidating}
                       onClick={async () => {
+                        const targetPid = project.id;
                         setConsolidating(true);
                         try {
-                          await api.consolidateMemory(project.id);
-                          setTimeout(() => void api.listMemories(project.id).then(setMemories), 1500);
+                          await api.consolidateMemory(targetPid);
+                          if (consolidateTimerRef.current) window.clearTimeout(consolidateTimerRef.current);
+                          consolidateTimerRef.current = window.setTimeout(() => {
+                            if (!mountedRef.current || activeProjectIdRef.current !== targetPid) return;
+                            void api
+                              .listMemories(targetPid)
+                              .then((list) => {
+                                if (mountedRef.current && activeProjectIdRef.current === targetPid) {
+                                  setMemories(list);
+                                }
+                              })
+                              .catch(() => {});
+                          }, 1500);
+                        } catch (ex) {
+                          if (mountedRef.current) {
+                            setErr(ex instanceof Error ? ex.message : '整理记忆失败');
+                          }
                         } finally {
-                          setConsolidating(false);
+                          if (mountedRef.current) setConsolidating(false);
                         }
                       }}
                       className="px-3 py-1.5 rounded-[7px] text-[12px] bg-[#171c23] border border-[#232a34] hover:border-[#7aa7f7]/50 text-[#e6eaf0] inline-flex items-center gap-1.5 cursor-pointer"
@@ -916,8 +962,17 @@ export function SettingsModal({
                             onClick={async (e) => {
                               e.stopPropagation();
                               if (!window.confirm(`删除记忆「${m.title || m.path}」？`)) return;
-                              await api.deleteMemory(project.id, m.path);
-                              setMemories((prev) => prev.filter((x) => x.path !== m.path));
+                              const targetPid = project.id;
+                              try {
+                                await api.deleteMemory(targetPid, m.path);
+                                if (mountedRef.current && activeProjectIdRef.current === targetPid) {
+                                  setMemories((prev) => prev.filter((x) => x.path !== m.path));
+                                }
+                              } catch (ex) {
+                                if (mountedRef.current) {
+                                  setErr(ex instanceof Error ? ex.message : '删除记忆失败');
+                                }
+                              }
                             }}
                             title="删除记忆"
                             className="p-1 text-[#8b95a6] hover:text-[#ef7a7a] cursor-pointer"
@@ -966,38 +1021,61 @@ export function LibraryModal({
   const [newBody, setNewBody] = useState('');
   const [newPinned, setNewPinned] = useState(true);
 
-  const loadAll = async () => {
-    const [m, st, c, d, a] = await Promise.all([
-      api.listMemories(project.id),
-      api.getMemoryStats(project.id).catch(() => null),
-      api.listMemoryChanges(project.id),
-      api.listDocs(project.id),
-      api.listArtifacts(project.id),
-    ]);
-    setMemories(m);
-    setMemStats(st);
-    setChanges(c);
-    setDocs(d);
-    setArtifacts(a);
+  const mountedRef = useRef(true);
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadAll = async (targetPid = project.id) => {
+    try {
+      const [m, st, c, d, a] = await Promise.all([
+        api.listMemories(targetPid),
+        api.getMemoryStats(targetPid).catch(() => null),
+        api.listMemoryChanges(targetPid),
+        api.listDocs(targetPid),
+        api.listArtifacts(targetPid),
+      ]);
+      if (!mountedRef.current || activeProjectIdRef.current !== targetPid) return;
+      setMemories(m);
+      setMemStats(st);
+      setChanges(c);
+      setDocs(d);
+      setArtifacts(a);
+    } catch {
+      // ignore transient fetch errors
+    }
   };
 
   useEffect(() => {
-    void loadAll();
+    setSelectedMem(null);
+    void loadAll(project.id);
   }, [project.id]);
 
   const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPath.trim() || !newBody.trim()) return;
-    await api.writeMemory(project.id, {
-      path: newPath.trim(),
-      title: newTitle.trim() || newPath.trim(),
-      body: newBody,
-      pinned: newPinned,
-    });
-    setAdding(false);
-    setNewTitle('');
-    setNewBody('');
-    await loadAll();
+    const targetPid = project.id;
+    try {
+      await api.writeMemory(targetPid, {
+        path: newPath.trim(),
+        title: newTitle.trim() || newPath.trim(),
+        body: newBody,
+        pinned: newPinned,
+      });
+      if (!mountedRef.current || activeProjectIdRef.current !== targetPid) return;
+      setAdding(false);
+      setNewTitle('');
+      setNewBody('');
+      await loadAll(targetPid);
+    } catch {
+      // keep form open on failure
+    }
   };
 
   return (
@@ -1201,8 +1279,14 @@ export function LibraryModal({
                   <div
                     key={m.id}
                     onClick={async () => {
-                      const res = await api.getMemoryBody(project.id, m.path);
-                      setSelectedMem({ memory: res.memory, body: res.body });
+                      const targetPid = project.id;
+                      try {
+                        const res = await api.getMemoryBody(targetPid, m.path);
+                        if (!mountedRef.current || activeProjectIdRef.current !== targetPid) return;
+                        setSelectedMem({ memory: res.memory, body: res.body });
+                      } catch {
+                        // ignore failed read
+                      }
                     }}
                     className={`p-3 rounded-[9px] border cursor-pointer ${
                       selectedMem?.memory.id === m.id
@@ -1218,8 +1302,13 @@ export function LibraryModal({
                         title={m.pinned ? '取消常驻' : '设为常驻'}
                         onClick={async (e) => {
                           e.stopPropagation();
-                          await api.setMemoryPinned(project.id, m.path, !m.pinned);
-                          await loadAll();
+                          const targetPid = project.id;
+                          try {
+                            await api.setMemoryPinned(targetPid, m.path, !m.pinned);
+                            await loadAll(targetPid);
+                          } catch {
+                            // ignore failed pin toggle
+                          }
                         }}
                         className="w-6 h-6 rounded-[5px] flex items-center justify-center text-[#8b95a6] hover:text-[#e6eaf0] hover:bg-[#1e2630] cursor-pointer"
                       >
@@ -1231,9 +1320,15 @@ export function LibraryModal({
                         onClick={async (e) => {
                           e.stopPropagation();
                           if (!window.confirm(`确定移除记忆「${m.title || m.path}」吗？`)) return;
-                          await api.deleteMemory(project.id, m.path);
-                          if (selectedMem?.memory.id === m.id) setSelectedMem(null);
-                          await loadAll();
+                          const targetPid = project.id;
+                          try {
+                            await api.deleteMemory(targetPid, m.path);
+                            if (!mountedRef.current || activeProjectIdRef.current !== targetPid) return;
+                            if (selectedMem?.memory.id === m.id) setSelectedMem(null);
+                            await loadAll(targetPid);
+                          } catch {
+                            // ignore failed delete
+                          }
                         }}
                         className="w-6 h-6 rounded-[5px] flex items-center justify-center text-[#8b95a6] hover:text-[#ef7a7a] hover:bg-[#ef7a7a]/10 cursor-pointer"
                       >
@@ -1326,6 +1421,14 @@ export function ImageLightbox({
 
   if (!image) return null;
 
+  const isCrossOriginImage = (() => {
+    try {
+      return new URL(image.url, window.location.origin).origin !== window.location.origin;
+    } catch {
+      return false;
+    }
+  })();
+
   return (
     <div
       className="fixed inset-0 z-[60] flex flex-col bg-[#030508]/92 backdrop-blur-xs"
@@ -1345,7 +1448,9 @@ export function ImageLightbox({
         </button>
         <a
           href={image.url}
-          download={image.name || 'image'}
+          download={isCrossOriginImage ? undefined : image.name || 'image'}
+          target={isCrossOriginImage ? '_blank' : undefined}
+          rel={isCrossOriginImage ? 'noopener noreferrer' : undefined}
           title="下载原图"
           className="h-[28px] px-2.5 rounded-[6px] text-[11.5px] text-[#98a2b3] hover:text-[#e6eaf0] bg-[#12161c] border border-[#232a34] hover:border-[#7aa7f7]/50 inline-flex items-center gap-1 no-underline"
         >
@@ -1656,7 +1761,18 @@ export function ViewerModal({
     const triggerUrl = (href: string, filename: string) => {
       const a = document.createElement('a');
       a.href = href;
-      a.download = filename;
+      let crossOrigin = false;
+      try {
+        crossOrigin = new URL(href, window.location.origin).origin !== window.location.origin;
+      } catch {
+        crossOrigin = false;
+      }
+      if (crossOrigin) {
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+      } else {
+        a.download = filename;
+      }
       document.body.appendChild(a);
       a.click();
       a.remove();

@@ -58,6 +58,8 @@ class AguSWRCache {
   private inflightProjects = new Map<string, Promise<ProjectDetail>>();
   private inflightThreads = new Map<string, Promise<ThreadDetail>>();
   private persistTimer: number | null = null;
+  private pendingTimers = new Set<number>();
+  private generation = 0;
 
   private storageKey(): string {
     return this.scopeKey ? `agu.swr.v1.${this.scopeKey}` : '';
@@ -87,10 +89,15 @@ class AguSWRCache {
   }
 
   private clearMemory() {
+    this.generation += 1;
     if (this.persistTimer) {
       window.clearTimeout(this.persistTimer);
       this.persistTimer = null;
     }
+    for (const tid of this.pendingTimers) {
+      window.clearTimeout(tid);
+    }
+    this.pendingTimers.clear();
     this.projects = null;
     this.projectDetails.clear();
     this.projectAt.clear();
@@ -149,29 +156,48 @@ class AguSWRCache {
     const key = this.storageKey();
     if (!key || typeof window === 'undefined') return;
     try {
-      // Keep recent projects and compact threads (last 20 msgs, omit heavy expanded activities).
+      // Keep recent projects and compact threads (last 20 msgs, recomputing oldestRowId/hasMore accurately).
       const recentProjects = Array.from(this.projectDetails.entries())
         .slice(-MAX_PERSISTED_PROJECTS)
-        .map(([id, d]): [string, ProjectDetail] => [
-          id,
-          {
-            ...d,
-            coordinatorMessages: d.coordinatorMessages.slice(-20),
-          },
-        ]);
+        .map(([id, d]): [string, ProjectDetail] => {
+          const allCoord = d.coordinatorMessages || [];
+          const slicedCoord = allCoord.slice(-20);
+          const trimmed = allCoord.length > slicedCoord.length;
+          return [
+            id,
+            {
+              ...d,
+              coordinatorMessages: slicedCoord,
+              coordinatorHasMore: Boolean(d.coordinatorHasMore || trimmed),
+              coordinatorOldestRowId: trimmed
+                ? slicedCoord[0]?.rowId || 0
+                : d.coordinatorOldestRowId || slicedCoord[0]?.rowId || 0,
+            },
+          ];
+        });
       const recentThreads = Array.from(this.threadDetails.entries())
         .slice(-MAX_PERSISTED_THREADS)
-        .map(([id, d]): [string, ThreadDetail] => [
-          id,
-          {
-            ...d,
-            messages: d.messages.slice(-20),
-            activities: d.activities.filter((a) => a.status === 'running'),
-            activitiesLoaded: d.activitySummary
-              ? d.activitySummary.total === d.activities.filter((a) => a.status === 'running').length
-              : d.activitiesLoaded,
-          },
-        ]);
+        .map(([id, d]): [string, ThreadDetail] => {
+          const allMsgs = d.messages || [];
+          const slicedMsgs = allMsgs.slice(-20);
+          const trimmed = allMsgs.length > slicedMsgs.length;
+          const runningActs = (d.activities || []).filter((a) => a.status === 'running');
+          return [
+            id,
+            {
+              ...d,
+              messages: slicedMsgs,
+              hasMoreMessages: Boolean(d.hasMoreMessages || trimmed),
+              oldestMessageRowId: trimmed
+                ? slicedMsgs[0]?.rowId || 0
+                : d.oldestMessageRowId || slicedMsgs[0]?.rowId || 0,
+              activities: runningActs,
+              activitiesLoaded: d.activitySummary
+                ? d.activitySummary.total === runningActs.length
+                : d.activitiesLoaded,
+            },
+          ];
+        });
 
       const snap: PersistedSnapshot = {
         v: 1,
@@ -229,10 +255,14 @@ class AguSWRCache {
 
   prefetchProject(projectId: string): void {
     if (!projectId || this.isProjectFresh(projectId) || this.inflightProjects.has(projectId)) return;
+    const scopeSnap = this.scopeKey;
+    const genSnap = this.generation;
     const p = api
       .getProject(projectId)
       .then((d) => {
-        this.setProjectDetail(projectId, d);
+        if (this.scopeKey === scopeSnap && this.generation === genSnap) {
+          this.setProjectDetail(projectId, d);
+        }
         return d;
       })
       .finally(() => {
@@ -276,9 +306,12 @@ class AguSWRCache {
 
   prefetchThread(threadId: string): void {
     if (!threadId || this.isThreadFresh(threadId) || this.inflightThreads.has(threadId)) return;
+    const scopeSnap = this.scopeKey;
+    const genSnap = this.generation;
     const p = api
       .getThread(threadId)
       .then((d) => {
+        if (this.scopeKey !== scopeSnap || this.generation !== genSnap) return d;
         const prev = this.threadDetails.get(threadId);
         // Never overwrite already-expanded activities on a passive prefetch.
         if (prev && prev.activities.length > d.activities.length) {
@@ -306,11 +339,15 @@ class AguSWRCache {
       .map((t) => t.id)
       .filter((id) => !this.isThreadFresh(id) && !this.inflightThreads.has(id));
     if (targets.length === 0) return;
+    const genSnap = this.generation;
     // Stagger lightly so primary UI traffic always goes first.
     targets.forEach((tid, idx) => {
-      window.setTimeout(() => {
+      const handle = window.setTimeout(() => {
+        this.pendingTimers.delete(handle);
+        if (this.generation !== genSnap) return;
         this.prefetchThread(tid);
       }, 220 + idx * 140);
+      this.pendingTimers.add(handle);
     });
   }
 

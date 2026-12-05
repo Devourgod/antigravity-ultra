@@ -349,17 +349,28 @@ export function Markdown({
       }
     }
 
-    // 2. Auto-linkify known session titles inside coordinator prose with live status icon.
+    // 2. Auto-linkify known session titles inside coordinator prose (skipping fenced code blocks, inline code, and URLs).
     if (threads && threads.length > 0 && onOpenThread) {
       const sorted = threads
         .filter((t) => t.title && t.title.length >= 2)
         .sort((a, b) => b.title.length - a.title.length)
         .slice(0, 32);
+      const replaceOutsideCodeAndUrls = (text: string, needle: string, replacement: string): string => {
+        const rx = new RegExp(escapeRegExp(needle), 'g');
+        // Split out fenced code blocks, inline code spans, and http(s) URLs so they are never corrupted.
+        const segs = text.split(/(```[\s\S]*?```|`[^`\n]+`|https?:\/\/[^\s)>"']+)/g);
+        return segs
+          .map((seg, i) => (i % 2 === 1 ? seg : seg.replace(rx, replacement)))
+          .join('');
+      };
       for (const t of sorted) {
         if (!src.includes(t.title)) continue;
         const placeholder = `AGUTHTOKEN${threadTokenMap.length}END`;
-        src = src.replace(new RegExp(escapeRegExp(t.title), 'g'), placeholder);
-        threadTokenMap.push(t);
+        const next = replaceOutsideCodeAndUrls(src, t.title, placeholder);
+        if (next !== src) {
+          src = next;
+          threadTokenMap.push(t);
+        }
       }
     }
 
@@ -402,9 +413,10 @@ export function Markdown({
 
     const sanitized = DOMPurify.sanitize(raw, {
       USE_PROFILES: { html: true },
+      ALLOW_DATA_ATTR: false,
       ALLOWED_URI_REGEXP:
         /^(?:(?:https?|mailto|file|agu-thread|agu-artifact):|[a-z]:[\\/]|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
-      ADD_ATTR: ['target', 'rel', 'data-thread-id', 'data-artifact-id', 'data-file-path', 'data-orig-src', 'data-full-src'],
+      ADD_ATTR: ['target', 'rel', 'data-thread-id', 'data-artifact-id', 'data-file-path'],
     });
     return linkifyHTML(sanitized, Boolean(onOpenFile), artifactById, projectId, threadId, basePath);
   }, [content, projectId, threadId, basePath, threads, artifacts, onOpenThread, onOpenFile, onOpenArtifactById]);
@@ -451,17 +463,18 @@ export function Markdown({
     // 0. Inline Markdown images -> open in floating Image Lightbox (full-res original) without closing underlying doc
     if (target.tagName === 'IMG') {
       const img = target as HTMLImageElement;
-      const src = img.getAttribute('data-full-src') || img.getAttribute('src') || img.currentSrc || '';
-      if (src) {
+      const rawSrc = (img.getAttribute('data-full-src') || img.getAttribute('src') || img.currentSrc || '').trim();
+      const isSafeImgUrl = /^https?:\/\//i.test(rawSrc) || (rawSrc.startsWith('/') && !rawSrc.startsWith('//'));
+      if (rawSrc && isSafeImgUrl) {
         e.preventDefault();
         const orig = img.getAttribute('data-orig-src') || '';
         const name =
           img.getAttribute('alt')?.trim() ||
           orig.split(/[/\\]/).pop() ||
-          src.split('/').pop()?.split('?')[0] ||
+          rawSrc.split('/').pop()?.split('?')[0] ||
           '图片预览';
         if (onOpenImage) {
-          onOpenImage(src, name);
+          onOpenImage(rawSrc, name);
         } else if (orig && onOpenFile) {
           onOpenFile(orig);
         }
@@ -469,11 +482,13 @@ export function Markdown({
       }
     }
 
+    const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/;
+
     // 1. Artifact mention (`agu-artifact://...` or `data-artifact-id`)
     const artEl = target.closest('[data-artifact-id]');
     if (artEl && onOpenArtifactById) {
       const aid = (artEl.getAttribute('data-artifact-id') || '').trim();
-      if (aid) {
+      if (aid && SAFE_ID_RE.test(aid)) {
         e.preventDefault();
         onOpenArtifactById(aid);
         return;
@@ -498,18 +513,20 @@ export function Markdown({
       const label = (anchor.textContent || '').trim();
       if (href.startsWith('agu-artifact://') && onOpenArtifactById) {
         e.preventDefault();
-        onOpenArtifactById(href.slice('agu-artifact://'.length));
+        const aid = href.slice('agu-artifact://'.length).trim();
+        if (SAFE_ID_RE.test(aid)) onOpenArtifactById(aid);
         return;
       }
-      const tid = anchor.getAttribute('data-thread-id');
-      if (tid && onOpenThread) {
+      const tid = (anchor.getAttribute('data-thread-id') || '').trim();
+      if (tid && SAFE_ID_RE.test(tid) && onOpenThread) {
         e.preventDefault();
         onOpenThread(tid);
         return;
       }
       if (href.startsWith('agu-thread://') && onOpenThread) {
         e.preventDefault();
-        onOpenThread(href.slice('agu-thread://'.length));
+        const rawTid = href.slice('agu-thread://'.length).trim();
+        if (SAFE_ID_RE.test(rawTid)) onOpenThread(rawTid);
         return;
       }
       if (href.startsWith('/api/artifacts/')) {
@@ -539,7 +556,9 @@ export function Markdown({
       if (
         /^https?:\/\//i.test(href) ||
         href.startsWith('/p/') ||
-        href.startsWith('/w/')
+        href.startsWith('/w/') ||
+        href.startsWith('/b/') ||
+        href.startsWith('/g/')
       ) {
         if (onOpenUrl) {
           e.preventDefault();

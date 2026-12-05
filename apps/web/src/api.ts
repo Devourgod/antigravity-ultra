@@ -263,7 +263,7 @@ export const api = {
     body: { title?: string; task: string; mode?: string; model?: string; isolated?: boolean; attachmentIds?: string[] },
   ) => request<Thread>(`/api/projects/${projectId}/threads`, { method: 'POST', body: JSON.stringify(body) }),
 
-  getThread: (id: string) => request<ThreadDetail>(`/api/threads/${id}`),
+  getThread: (id: string) => request<ThreadDetail>(`/api/threads/${encodeURIComponent(id)}`),
   listThreadActivities: (threadId: string, offset = 0, limit = 60) =>
     request<{ activities: Activity[]; total: number; offset: number; limit: number; hasMore: boolean }>(
       `/api/threads/${threadId}/activities?offset=${offset}&limit=${limit}`,
@@ -369,7 +369,10 @@ export const api = {
 export function parseJSONSafe<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback;
   try {
-    return JSON.parse(raw) as T;
+    const parsed = JSON.parse(raw);
+    if (parsed === null || parsed === undefined) return fallback;
+    if (Array.isArray(fallback) && !Array.isArray(parsed)) return fallback;
+    return parsed as T;
   } catch {
     return fallback;
   }

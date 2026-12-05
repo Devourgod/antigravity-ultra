@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -210,6 +210,7 @@ export function DecisionCard({
   onChoose: (decisionId: string, optionId: string) => Promise<void>;
 }) {
   const [submitting, setSubmitting] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const options = parseJSONSafe<DecisionOption[]>(decision.options, []);
   const pending = decision.status === 'pending';
 
@@ -218,11 +219,13 @@ export function DecisionCard({
   }
 
   const handlePick = async (optionId: string) => {
-    if (!pending || readOnly || submitting) return;
+    if (!pending || readOnly || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(optionId);
     try {
       await onChoose(decision.id, optionId);
     } finally {
+      submittingRef.current = false;
       setSubmitting(null);
     }
   };
@@ -291,6 +294,7 @@ export function PermissionCard({
   onDecide: (permissionId: string, optionId: string) => Promise<void>;
 }) {
   const [submitting, setSubmitting] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const [expanded, setExpanded] = useState(false);
   const options = parseJSONSafe<PermissionOption[]>(permission.options, []);
   const pending = permission.status === 'pending';
@@ -303,14 +307,16 @@ export function PermissionCard({
   const detailText = rawDetail || (rawTitle.length > 100 || rawTitle.includes('\n') ? rawTitle : '');
 
   const chosenOpt = options.find((o) => o.optionId === permission.chosenOption);
-  const wasAllowed = Boolean(chosenOpt?.kind.startsWith('allow'));
+  const wasAllowed = Boolean(chosenOpt?.kind?.startsWith('allow'));
 
   const handleClick = async (optionId: string) => {
-    if (!pending || submitting) return;
+    if (!pending || readOnly || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(optionId);
     try {
       await onDecide(permission.id, optionId);
     } finally {
+      submittingRef.current = false;
       setSubmitting(null);
     }
   };
@@ -370,7 +376,7 @@ export function PermissionCard({
           ) : (
             <div className="mt-3 flex items-center gap-2 flex-wrap">
               {options.map((opt) => {
-                const isAllow = opt.kind.startsWith('allow');
+                const isAllow = Boolean(opt.kind?.startsWith('allow'));
                 return (
                   <button
                     key={opt.optionId}

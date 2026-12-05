@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AdminUser, AuthStatus, Invite, InviteProjectGrant, Project } from '../types';
-import { api } from '../api';
+import { api, setAuthToken } from '../api';
 
 interface TeamModalProps {
   authStatus: AuthStatus;
@@ -288,9 +288,19 @@ export function TeamModal({
   };
 
   const handleLogout = async () => {
-    await api.authLogout();
-    await onAuthChanged();
-    onClose();
+    try {
+      await api.authLogout();
+    } catch {
+      // ignore network error; still clear local session state
+    } finally {
+      setAuthToken('');
+      try {
+        await onAuthChanged();
+      } catch {
+        // ignore post-logout refresh errors
+      }
+      onClose();
+    }
   };
 
   return (
