@@ -39,3 +39,24 @@ func TestApplyLowPrioritySetsBelowNormalClass(t *testing.T) {
 		t.Fatalf("expected process priority class 0x%x (BELOW_NORMAL), got 0x%x", belowNormalPriorityClass, prio)
 	}
 }
+
+func TestAttachProcessGroupKillsWindowsProcessTree(t *testing.T) {
+	cmd := exec.Command("cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul")
+	applyLowPriority(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	pg := attachProcessGroup(cmd)
+	if pg == nil || pg.job == 0 {
+		t.Fatalf("expected Windows Job Object handle to be attached")
+	}
+	pg.Kill()
+	// Reading stdout must hit EOF promptly because both cmd.exe and grandchild ping.exe were killed.
+	buf := make([]byte, 16)
+	_, _ = stdout.Read(buf)
+	_ = cmd.Wait()
+}

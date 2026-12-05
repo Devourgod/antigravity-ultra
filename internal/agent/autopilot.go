@@ -71,7 +71,17 @@ func (r *Runtime) StartAutopilot(ctx context.Context, in storage.AutopilotInput)
 		in.MaxRounds = 30
 	}
 
+	r.apMu.Lock()
+	if existing, lerr := r.store.ListAutopilots(ctx, in.ProjectID); lerr == nil {
+		for _, cur := range existing {
+			if cur.Status == domain.AutopilotRunning || cur.Status == domain.AutopilotPaused {
+				r.apMu.Unlock()
+				return domain.Autopilot{}, fmt.Errorf("该项目已有进行中的通宵值守「%s」（%s），请先停止后再启动新任务", cur.Title, cur.ID)
+			}
+		}
+	}
 	ap, err := r.store.CreateAutopilot(ctx, in)
+	r.apMu.Unlock()
 	if err != nil {
 		return domain.Autopilot{}, err
 	}
@@ -287,14 +297,15 @@ func (r *Runtime) tickAutopilotLocked(ctx context.Context, ap domain.Autopilot) 
 	}
 
 	// Case 2: Inspect the currently active session thread.
-	th, err := r.store.GetThread(ctx, ap.ActiveThreadID)
+	oldActiveID := ap.ActiveThreadID
+	th, err := r.store.GetThread(ctx, oldActiveID)
 	if err != nil {
 		if err == storage.ErrNotFound {
 			ap.ActiveThreadID = ""
-			if ap.BuildThreadID == th.ID {
+			if ap.BuildThreadID == oldActiveID {
 				ap.BuildThreadID = ""
 			}
-			if ap.ReviewThreadID == th.ID {
+			if ap.ReviewThreadID == oldActiveID {
 				ap.ReviewThreadID = ""
 			}
 			return r.store.SaveAutopilot(ctx, ap)

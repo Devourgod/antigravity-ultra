@@ -47,12 +47,22 @@ func (g *Gemini) Stream(ctx context.Context, req Request, onDelta func(Delta)) (
 			case <-time.After(time.Duration(attempt*attempt) * 2 * time.Second):
 			}
 		}
-		res, err := g.streamOnce(ctx, body, onDelta)
+		emitted := false
+		wrappedDelta := onDelta
+		if onDelta != nil {
+			wrappedDelta = func(d Delta) {
+				if d.Text != "" || d.Reasoning != "" {
+					emitted = true
+				}
+				onDelta(d)
+			}
+		}
+		res, err := g.streamOnce(ctx, body, wrappedDelta)
 		if err == nil {
 			return res, nil
 		}
 		lastErr = err
-		if !isRetryableGeminiErr(err) {
+		if emitted || !isRetryableGeminiErr(err) {
 			return Result{}, err
 		}
 	}

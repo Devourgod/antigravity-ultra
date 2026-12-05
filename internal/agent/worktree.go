@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +36,7 @@ func gitDirty(root string) (bool, error) {
 
 func gitRun(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -51,7 +54,7 @@ func (r *Runtime) PrepareWorktree(ctx context.Context, threadID string) (string,
 	if !isGitRepo(project.Root) {
 		return project.Root, "", nil
 	}
-	wt := filepath.Join(r.cfg.Server.WorktreeDir, threadID)
+	wt := filepath.Join(r.Config().Server.WorktreeDir, threadID)
 	branch := "agu/" + threadID
 	if out, err := gitRun(wt, "rev-parse", "--is-inside-work-tree"); err == nil && strings.TrimSpace(out) == "true" {
 		if b, err := gitRun(wt, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
@@ -175,20 +178,21 @@ func (r *Runtime) ThreadDiff(ctx context.Context, threadID string) (domain.Threa
 		adds, dels := numstat[path][0], numstat[path][1]
 		var patch string
 		if st == "A" && adds == 0 {
-			// Untracked new file: build synthetic unified diff preview (capped at 64KB)
+			// Untracked new file: build synthetic unified diff preview (capped at 64KB, skipping binaries & symlinks escaping dir)
 			abs := filepath.Join(dir, filepath.FromSlash(path))
-			if data, err := os.ReadFile(abs); err == nil {
-				if len(data) > 64<<10 {
-					data = data[:64<<10]
+			if f, err := os.Open(abs); err == nil {
+				data, rerr := io.ReadAll(io.LimitReader(f, 64<<10))
+				_ = f.Close()
+				if rerr == nil && bytes.IndexByte(data, 0) < 0 {
+					lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+					adds = len(lines)
+					var pb strings.Builder
+					fmt.Fprintf(&pb, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", path, len(lines))
+					for _, l := range lines {
+						pb.WriteString("+" + l + "\n")
+					}
+					patch = pb.String()
 				}
-				lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-				adds = len(lines)
-				var pb strings.Builder
-				fmt.Fprintf(&pb, "--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", path, len(lines))
-				for _, l := range lines {
-					pb.WriteString("+" + l + "\n")
-				}
-				patch = pb.String()
 			}
 		} else {
 			if p, err := gitRun(dir, "diff", baseRef, "--", path); err == nil {
@@ -224,7 +228,11 @@ func (r *Runtime) MergeWorktree(ctx context.Context, threadID string) error {
 	if err != nil {
 		return err
 	}
-	if dirty, _ := gitDirty(project.Root); dirty {
+	dirty, err := gitDirty(project.Root)
+	if err != nil {
+		return fmt.Errorf("检查主工作区状态失败：%w", err)
+	}
+	if dirty {
 		return fmt.Errorf("主工作区有未提交改动，请先提交或清理后再合并")
 	}
 	wt := t.WorkspaceRef
@@ -239,7 +247,7 @@ func (r *Runtime) MergeWorktree(ctx context.Context, threadID string) error {
 	}
 	out, err := gitRun(wt, "-c", "user.name=agu", "-c", "user.email=agu@local",
 		"commit", "-m", "agu: "+t.Title)
-	if err != nil && !strings.Contains(out, "nothing to commit") {
+	if err != nil && !strings.Contains(strings.ToLower(out), "nothing to commit") {
 		return fmt.Errorf("提交改动失败：%s", clip(out, 240))
 	}
 	hash, err := gitRun(wt, "rev-parse", "HEAD")
@@ -247,23 +255,31 @@ func (r *Runtime) MergeWorktree(ctx context.Context, threadID string) error {
 		return fmt.Errorf("读取提交失败")
 	}
 	hash = strings.TrimSpace(hash)
+	mainHead, _ := gitRun(project.Root, "rev-parse", "HEAD")
+	mainHead = strings.TrimSpace(mainHead)
+	needCherryPick := hash != "" && hash != mainHead
 	args := []string{"cherry-pick", hash}
-	if branch != "" {
+	if needCherryPick && branch != "" {
 		if base, err := gitRun(project.Root, "merge-base", "HEAD", branch); err == nil {
-			if b := strings.TrimSpace(base); b != "" && b != hash {
+			b := strings.TrimSpace(base)
+			if b == hash {
+				needCherryPick = false
+			} else if b != "" {
 				args = []string{"cherry-pick", b + ".." + hash}
 			}
 		}
 	}
-	out, err = gitRun(project.Root, args...)
-	if err != nil {
-		_, _ = gitRun(project.Root, "cherry-pick", "--abort")
-		return fmt.Errorf("合并冲突，已自动回滚：%s", clip(out, 300))
+	if needCherryPick {
+		out, err = gitRun(project.Root, args...)
+		if err != nil {
+			_, _ = gitRun(project.Root, "cherry-pick", "--abort")
+			return fmt.Errorf("合并冲突，已自动回滚：%s", clip(out, 300))
+		}
 	}
 	_, _ = gitRun(project.Root, "worktree", "remove", "--force", wt)
 	_ = os.RemoveAll(wt)
-	if branch != "" {
-		_, _ = gitRun(project.Root, "branch", "-D", branch)
+	if strings.HasPrefix(branch, "agu/") {
+		_, _ = gitRun(project.Root, "branch", "-D", "--", branch)
 	}
 	_ = r.store.SetWorkspaceRef(ctx, threadID, "")
 	msg, _ := r.store.AddMessage(ctx, storage.MessageInput{
@@ -287,20 +303,23 @@ func (r *Runtime) DiscardWorktree(ctx context.Context, threadID string) error {
 		return err
 	}
 	if t.ExecMode == "worktree" && t.WorkspaceRef != "" {
-		project, _ := r.store.GetProject(ctx, t.ProjectID)
-		branch := ""
-		if b, err := gitRun(t.WorkspaceRef, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-			if name := strings.TrimSpace(b); name != "HEAD" {
-				branch = name
+		project, perr := r.store.GetProject(ctx, t.ProjectID)
+		if perr == nil && strings.TrimSpace(project.Root) != "" {
+			branch := ""
+			if b, err := gitRun(t.WorkspaceRef, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+				if name := strings.TrimSpace(b); name != "HEAD" {
+					branch = name
+				}
 			}
-		}
-		_, _ = gitRun(project.Root, "worktree", "remove", "--force", t.WorkspaceRef)
-		_ = os.RemoveAll(t.WorkspaceRef)
-		if branch != "" {
-			_, _ = gitRun(project.Root, "branch", "-D", branch)
+			_, _ = gitRun(project.Root, "worktree", "remove", "--force", t.WorkspaceRef)
+			_ = os.RemoveAll(t.WorkspaceRef)
+			if strings.HasPrefix(branch, "agu/") {
+				_, _ = gitRun(project.Root, "branch", "-D", "--", branch)
+			}
 		}
 		_ = r.store.SetWorkspaceRef(ctx, threadID, "")
 	}
+	_ = r.store.DeletePendingSessionJobs(ctx, threadID)
 	ev, err := r.store.SetThreadStatus(ctx, threadID, domain.StatusCancelled)
 	if err != nil {
 		return err

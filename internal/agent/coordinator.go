@@ -760,6 +760,12 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 					Role: "tool", ToolCallID: call.ID, ToolName: "stop_autopilot",
 					Content: fmt.Sprintf("已停止通宵值守 %s「%s」（状态：%s）。", stopped.ID, stopped.Title, stopped.Status),
 				})
+
+			default:
+				toolResults = append(toolResults, providers.Message{
+					Role: "tool", ToolCallID: call.ID, ToolName: call.Function.Name,
+					Content: "未知或不可用的工具：" + call.Function.Name,
+				})
 			}
 		}
 		if len(actions) > 0 {

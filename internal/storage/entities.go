@@ -260,8 +260,12 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		_, _ = tx.ExecContext(ctx, `DELETE FROM jobs WHERE project_id = ?`, id)
-		_, _ = tx.ExecContext(ctx, `DELETE FROM operations WHERE project_id = ?`, id)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE project_id = ?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM operations WHERE project_id = ?`, id); err != nil {
+			return err
+		}
 		return nil
 	})
 }
@@ -579,6 +583,10 @@ func (s *Store) RecoverInterrupted(ctx context.Context) ([]string, error) {
 		}
 		pairs = append(pairs, p)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 	seen := map[string]bool{}
 	var threads []string
@@ -589,7 +597,11 @@ func (s *Store) RecoverInterrupted(ctx context.Context) ([]string, error) {
 		}
 		if !seen[p.threadID] {
 			seen[p.threadID] = true
-			threads = append(threads, p.threadID)
+			// Do not revive threads that were explicitly cancelled or resolved before crash.
+			if th, terr := s.GetThread(ctx, p.threadID); terr == nil &&
+				th.Status != domain.StatusCancelled && th.Resolution != domain.ResolutionResolved {
+				threads = append(threads, p.threadID)
+			}
 		}
 	}
 	for _, id := range threads {
@@ -598,8 +610,8 @@ func (s *Store) RecoverInterrupted(ctx context.Context) ([]string, error) {
 		_ = s.CancelPendingPermissions(ctx, id)
 	}
 	rows, err = s.db.QueryContext(ctx,
-		`SELECT id FROM threads WHERE status IN (?, ?) AND kind = ?`,
-		domain.StatusRunning, domain.StatusWaitingPermission, domain.ThreadSession)
+		`SELECT id FROM threads WHERE status IN (?, ?) AND kind = ? AND resolution != ?`,
+		domain.StatusRunning, domain.StatusWaitingPermission, domain.ThreadSession, domain.ResolutionResolved)
 	if err != nil {
 		return threads, err
 	}
@@ -613,6 +625,10 @@ func (s *Store) RecoverInterrupted(ctx context.Context) ([]string, error) {
 		if !seen[id] {
 			orphans = append(orphans, id)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return threads, err
 	}
 	rows.Close()
 	for _, id := range orphans {
@@ -687,13 +703,33 @@ func (s *Store) AddMessageOnce(ctx context.Context, in MessageInput) (domain.Mes
 			`SELECT id FROM messages WHERE operation_key = ?`, in.OperationKey).Scan(&existingID)
 		if err == nil {
 			m, err := s.GetMessage(ctx, existingID)
-			return m, false, err
+			if err != nil {
+				return domain.Message{}, false, err
+			}
+			if m.ProjectID != in.ProjectID || m.ThreadID != in.ThreadID {
+				return domain.Message{}, false, ErrStaleVersion
+			}
+			return m, false, nil
 		}
 		if err != sql.ErrNoRows {
 			return domain.Message{}, false, err
 		}
 	}
 	m, err := s.AddMessage(ctx, in)
+	if err != nil && in.OperationKey != "" && strings.Contains(strings.ToLower(err.Error()), "unique") {
+		var existingID string
+		if qerr := s.db.QueryRowContext(ctx,
+			`SELECT id FROM messages WHERE operation_key = ?`, in.OperationKey).Scan(&existingID); qerr == nil {
+			existing, gerr := s.GetMessage(ctx, existingID)
+			if gerr != nil {
+				return domain.Message{}, false, gerr
+			}
+			if existing.ProjectID != in.ProjectID || existing.ThreadID != in.ThreadID {
+				return domain.Message{}, false, ErrStaleVersion
+			}
+			return existing, false, nil
+		}
+	}
 	return m, err == nil, err
 }
 
