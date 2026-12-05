@@ -1104,23 +1104,31 @@ func (r *Runtime) buildMCPServers(projectID string, t domain.Thread) []acp.MCPSe
 	if err != nil {
 		return nil
 	}
+	cfg := r.Config()
 	port := "17890"
-	if _, p, err := net.SplitHostPort(r.cfg.Server.Listen); err == nil && p != "" {
+	if _, p, err := net.SplitHostPort(cfg.Server.Listen); err == nil && p != "" {
 		port = p
 	}
 	base := "http://127.0.0.1:" + port
+	tok := strings.TrimSpace(cfg.Server.InternalToken)
+	if tok == "" {
+		tok = strings.TrimSpace(cfg.Server.Token)
+	}
+	env := []acp.MCPEnvVar{}
+	if tok != "" {
+		env = append(env, acp.MCPEnvVar{Name: "AGU_MCP_TOKEN", Value: tok})
+	}
 	return []acp.MCPServerSpec{{
 		Name:    "agu",
 		Command: exe,
 		Args: []string{
 			"mcp-serve",
 			"--server", base,
-			"--token", r.cfg.Server.Token,
 			"--project", projectID,
 			"--thread", t.ID,
 			"--role", mcpRoleForThread(projectID, t),
 		},
-		Env: []acp.MCPEnvVar{},
+		Env: env,
 	}}
 }
 

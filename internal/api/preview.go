@@ -29,15 +29,35 @@ type ProjectWebPage struct {
 
 var htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
-// PreviewServer serves project files on a dedicated origin, so generated
-// pages get working localStorage without sharing the workbench's origin.
+// PreviewServer serves project files on a dedicated origin (or same-origin sandboxed fallback),
+// so generated pages get working execution without compromising the workbench origin.
 type PreviewServer struct {
-	store *storage.Store
-	cfg   config.Config
+	store      *storage.Store
+	cfgMu      sync.RWMutex
+	cfg        config.Config
+	cfgFn      func() config.Config
+	sameOrigin bool
 }
 
 func NewPreview(store *storage.Store, cfg config.Config) *PreviewServer {
 	return &PreviewServer{store: store, cfg: cfg}
+}
+
+func newSameOriginPreview(store *storage.Store, cfgFn func() config.Config) *PreviewServer {
+	return &PreviewServer{store: store, cfgFn: cfgFn, sameOrigin: true}
+}
+
+func newExternalPreview(store *storage.Store, cfgFn func() config.Config) *PreviewServer {
+	return &PreviewServer{store: store, cfgFn: cfgFn, sameOrigin: false}
+}
+
+func (p *PreviewServer) currentConfig() config.Config {
+	if p.cfgFn != nil {
+		return p.cfgFn()
+	}
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+	return p.cfg
 }
 
 func (p *PreviewServer) Handler() http.Handler {
@@ -46,7 +66,11 @@ func (p *PreviewServer) Handler() http.Handler {
 	mux.HandleFunc("GET /w/{id}/{path...}", p.ServeWorktree)
 	mux.HandleFunc("GET /b/{id}/{path...}", p.ServeBrain)
 	mux.HandleFunc("GET /g/{id}/{wt}/{path...}", p.ServeGitWorktree)
-	return withGzip(mux)
+	return withGzip(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		mux.ServeHTTP(w, r)
+	}))
 }
 
 // resolvePreviewActor checks either an active user session cookie (`agu_session`) or
@@ -58,7 +82,12 @@ func (p *PreviewServer) resolvePreviewActor(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	userCount, _ := p.store.CountUsers(r.Context())
-	token := strings.TrimSpace(p.cfg.Server.Token)
+	cfg := p.currentConfig()
+	token := strings.TrimSpace(cfg.Server.Token)
+	internalToken := strings.TrimSpace(cfg.Server.InternalToken)
+	if internalToken != "" && isLoopbackRequest(r) && constantTimeEquals(strings.TrimSpace(r.Header.Get("X-AGU-Token")), internalToken) {
+		return "", true, true
+	}
 	if userCount > 0 {
 		// Multi-user mode: require real session cookie (or direct loopback X-AGU-Token).
 		if token != "" && isLoopbackRequest(r) && constantTimeEquals(strings.TrimSpace(r.Header.Get("X-AGU-Token")), token) {
@@ -139,7 +168,8 @@ func (p *PreviewServer) ServeWorktree(w http.ResponseWriter, r *http.Request) {
 // ServeBrain serves HTML/image artifacts generated inside an Antigravity CLI session's
 // brain directory (e.g. comparison pages or screenshots) while blocking internal logs.
 func (p *PreviewServer) ServeBrain(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := p.resolvePreviewActor(w, r); !ok {
+	userID, isAdmin, ok := p.resolvePreviewActor(w, r)
+	if !ok {
 		http.Error(w, "需要登录后预览", http.StatusUnauthorized)
 		return
 	}
@@ -148,10 +178,22 @@ func (p *PreviewServer) ServeBrain(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid session id", http.StatusForbidden)
 		return
 	}
-	rel := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+r.PathValue("path"))), "/"))
+	if !isAdmin {
+		th, err := p.store.GetThreadByCLISessionID(r.Context(), sid)
+		if err != nil {
+			http.Error(w, "无权访问该会话产物", http.StatusForbidden)
+			return
+		}
+		role, rerr := p.store.ProjectRoleForUser(r.Context(), th.ProjectID, userID)
+		if rerr != nil || role == "" {
+			http.Error(w, "无权访问该会话产物", http.StatusForbidden)
+			return
+		}
+	}
+	rel := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.ReplaceAll(r.PathValue("path"), "\\", "/"))), "/"))
 	if strings.HasPrefix(rel, ".system_generated/") || rel == ".system_generated" ||
 		strings.HasPrefix(rel, ".user_uploaded/") || rel == ".user_uploaded" ||
-		strings.HasSuffix(rel, ".metadata.json") {
+		strings.HasSuffix(rel, ".metadata.json") || hasBlockedPathSegment(rel) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -195,13 +237,32 @@ func (p *PreviewServer) ServeGitWorktree(w http.ResponseWriter, r *http.Request)
 	p.serveRoot(w, r, wtDir)
 }
 
-func (p *PreviewServer) serveRoot(w http.ResponseWriter, r *http.Request, rootPath string) {
-	rel := strings.TrimPrefix(filepath.Clean("/"+r.PathValue("path")), "/")
-	if rel == "" || rel == "." {
-		rel = "index.html"
+func hasBlockedPathSegment(slashPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(slashPath), "/") {
+		low := strings.ToLower(strings.TrimSpace(seg))
+		if low == ".git" || low == ".local" {
+			return true
+		}
 	}
-	clean := filepath.ToSlash(rel)
-	if strings.HasPrefix(clean, ".git/") || strings.HasPrefix(clean, ".local/") || clean == ".git" || clean == ".local" {
+	return false
+}
+
+func isActiveScriptableExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".html", ".htm", ".xhtml", ".svg", ".xml", ".mjs", ".js":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *PreviewServer) serveRoot(w http.ResponseWriter, r *http.Request, rootPath string) {
+	rawPath := strings.ReplaceAll(r.PathValue("path"), "\\", "/")
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+rawPath)), "/")
+	if clean == "" || clean == "." {
+		clean = "index.html"
+	}
+	if hasBlockedPathSegment(clean) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -210,8 +271,17 @@ func (p *PreviewServer) serveRoot(w http.ResponseWriter, r *http.Request, rootPa
 		http.Error(w, "bad root", http.StatusInternalServerError)
 		return
 	}
-	abs, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(rel)))
-	if err != nil || (abs != root && !strings.HasPrefix(abs, root+string(filepath.Separator))) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	abs, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(clean)))
+	if err != nil {
+		http.Error(w, "path escapes project", http.StatusForbidden)
+		return
+	}
+	if _, inside := relWithinRootDir(root, abs); !inside && !strings.EqualFold(abs, root) {
 		http.Error(w, "path escapes project", http.StatusForbidden)
 		return
 	}
@@ -239,13 +309,33 @@ func (p *PreviewServer) serveRoot(w http.ResponseWriter, r *http.Request, rootPa
 	}
 	if info.IsDir() {
 		abs = filepath.Join(abs, "index.html")
-		if _, err := os.Stat(abs); err != nil {
+		info, err = os.Stat(abs)
+		if err != nil {
 			http.NotFound(w, r)
 			return
 		}
 	}
+	realAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	realRel, inside := relWithinRootDir(realRoot, realAbs)
+	if !inside || hasBlockedPathSegment(realRel) {
+		http.Error(w, "path escapes project", http.StatusForbidden)
+		return
+	}
+	if !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	if p.sameOrigin && isActiveScriptableExt(filepath.Ext(realAbs)) {
+		// Force opaque origin on same-port workbench previews so untrusted HTML/SVG cannot read
+		// AGU session cookies, localStorage, or invoke authenticated /api/* endpoints.
+		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock")
+	}
 	w.Header().Set("Cache-Control", "no-cache")
-	f, err := os.Open(abs)
+	f, err := os.Open(realAbs)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -253,7 +343,7 @@ func (p *PreviewServer) serveRoot(w http.ResponseWriter, r *http.Request, rootPa
 	defer f.Close()
 	// ServeContent avoids ServeFile's /index.html -> ./ redirect, which would
 	// break relative asset URLs inside the preview iframe.
-	http.ServeContent(w, r, filepath.Base(abs), info.ModTime(), f)
+	http.ServeContent(w, r, filepath.Base(realAbs), info.ModTime(), f)
 }
 
 func findPreviewFallback(absRoot, clean string) (string, bool) {

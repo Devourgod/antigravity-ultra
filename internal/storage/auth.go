@@ -100,6 +100,48 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	return n, err
 }
 
+func (s *Store) CreateInitialAdmin(ctx context.Context, username, displayName, password string) (domain.User, error) {
+	uName, err := normalizeUsername(username)
+	if err != nil {
+		return domain.User{}, err
+	}
+	dName := strings.TrimSpace(displayName)
+	if dName == "" {
+		dName = uName
+	}
+	pwHash, err := HashPassword(password)
+	if err != nil {
+		return domain.User{}, err
+	}
+	ts := now()
+	u := domain.User{
+		ID:          newID("usr"),
+		Username:    uName,
+		DisplayName: dName,
+		Role:        domain.UserRoleAdmin,
+		CreatedAt:   ParseTime(ts),
+		UpdatedAt:   ParseTime(ts),
+	}
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrUserExists
+		}
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO users(id, username, display_name, password_hash, role, disabled, created_at, updated_at)
+			 VALUES(?,?,?,?,?,0,?,?)`,
+			u.ID, u.Username, u.DisplayName, pwHash, u.Role, ts, ts)
+		return err
+	})
+	if err != nil {
+		return domain.User{}, err
+	}
+	return u, nil
+}
+
 func (s *Store) CreateUser(ctx context.Context, username, displayName, password, role string) (domain.User, error) {
 	uName, err := normalizeUsername(username)
 	if err != nil {
@@ -214,75 +256,108 @@ func (s *Store) ListUsers(ctx context.Context) ([]domain.User, error) {
 }
 
 func (s *Store) UpdateUser(ctx context.Context, id string, displayName *string, role *string, disabled *bool, newPassword *string) (domain.User, error) {
-	cur, err := s.GetUser(ctx, id)
-	if err != nil {
-		return domain.User{}, err
-	}
-	nextName := cur.DisplayName
-	if displayName != nil && strings.TrimSpace(*displayName) != "" {
-		nextName = strings.TrimSpace(*displayName)
-	}
-	nextRole := cur.Role
-	if role != nil {
-		if *role == domain.UserRoleAdmin {
-			nextRole = domain.UserRoleAdmin
-		} else {
-			nextRole = domain.UserRoleUser
-		}
-	}
-	nextDisabled := cur.Disabled
-	if disabled != nil {
-		nextDisabled = *disabled
-	}
-	if cur.Role == domain.UserRoleAdmin && !cur.Disabled && (nextRole != domain.UserRoleAdmin || nextDisabled) {
-		var otherAdmins int
-		_ = s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ?`, id).Scan(&otherAdmins)
-		if otherAdmins == 0 {
-			return domain.User{}, ErrLastAdmin
-		}
-	}
 	var pwHash string
 	if newPassword != nil && *newPassword != "" {
+		var err error
 		pwHash, err = HashPassword(*newPassword)
 		if err != nil {
 			return domain.User{}, err
 		}
 	}
-	ts := now()
-	if pwHash != "" {
-		_, err = s.db.ExecContext(ctx,
-			`UPDATE users SET display_name = ?, role = ?, disabled = ?, password_hash = ?, updated_at = ? WHERE id = ?`,
-			nextName, nextRole, boolInt(nextDisabled), pwHash, ts, id)
-	} else {
-		_, err = s.db.ExecContext(ctx,
-			`UPDATE users SET display_name = ?, role = ?, disabled = ?, updated_at = ? WHERE id = ?`,
-			nextName, nextRole, boolInt(nextDisabled), ts, id)
-	}
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var cur domain.User
+		var created, updated string
+		var curDisabled int
+		err := tx.QueryRowContext(ctx,
+			`SELECT id, username, display_name, role, disabled, created_at, updated_at FROM users WHERE id = ?`, id).
+			Scan(&cur.ID, &cur.Username, &cur.DisplayName, &cur.Role, &curDisabled, &created, &updated)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		cur.Disabled = curDisabled == 1
+
+		nextName := cur.DisplayName
+		if displayName != nil && strings.TrimSpace(*displayName) != "" {
+			nextName = strings.TrimSpace(*displayName)
+		}
+		nextRole := cur.Role
+		if role != nil {
+			if *role == domain.UserRoleAdmin {
+				nextRole = domain.UserRoleAdmin
+			} else {
+				nextRole = domain.UserRoleUser
+			}
+		}
+		nextDisabled := cur.Disabled
+		if disabled != nil {
+			nextDisabled = *disabled
+		}
+		if cur.Role == domain.UserRoleAdmin && !cur.Disabled && (nextRole != domain.UserRoleAdmin || nextDisabled) {
+			var otherAdmins int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ?`, id).Scan(&otherAdmins); err != nil {
+				return err
+			}
+			if otherAdmins == 0 {
+				return ErrLastAdmin
+			}
+		}
+		ts := now()
+		if pwHash != "" {
+			_, err = tx.ExecContext(ctx,
+				`UPDATE users SET display_name = ?, role = ?, disabled = ?, password_hash = ?, updated_at = ? WHERE id = ?`,
+				nextName, nextRole, boolInt(nextDisabled), pwHash, ts, id)
+		} else {
+			_, err = tx.ExecContext(ctx,
+				`UPDATE users SET display_name = ?, role = ?, disabled = ?, updated_at = ? WHERE id = ?`,
+				nextName, nextRole, boolInt(nextDisabled), ts, id)
+		}
+		if err != nil {
+			return err
+		}
+		if nextDisabled || pwHash != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return domain.User{}, err
-	}
-	if nextDisabled {
-		_ = s.DeleteUserSessions(ctx, id)
 	}
 	return s.GetUser(ctx, id)
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id string) error {
-	cur, err := s.GetUser(ctx, id)
-	if err != nil {
-		return err
-	}
-	if cur.Role == domain.UserRoleAdmin && !cur.Disabled {
-		var otherAdmins int
-		_ = s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ?`, id).Scan(&otherAdmins)
-		if otherAdmins == 0 {
-			return ErrLastAdmin
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		var role string
+		var curDisabled int
+		err := tx.QueryRowContext(ctx, `SELECT role, disabled FROM users WHERE id = ?`, id).Scan(&role, &curDisabled)
+		if err == sql.ErrNoRows {
+			return ErrNotFound
 		}
-	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
-	return err
+		if err != nil {
+			return err
+		}
+		if role == domain.UserRoleAdmin && curDisabled == 0 {
+			var otherAdmins int
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> ?`, id).Scan(&otherAdmins); err != nil {
+				return err
+			}
+			if otherAdmins == 0 {
+				return ErrLastAdmin
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id = ?`, id); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, id)
+		return err
+	})
 }
 
 func (s *Store) CreateSession(ctx context.Context, userID, label string, ttl time.Duration) (string, error) {

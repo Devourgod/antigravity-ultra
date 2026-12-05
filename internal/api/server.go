@@ -31,23 +31,44 @@ import (
 )
 
 type Server struct {
-	store   *storage.Store
-	rt      *agent.Runtime
-	cfg     config.Config
-	hub     *bus.Hub
-	limiter *loginRateLimiter
-	preview *PreviewServer
+	store      *storage.Store
+	rt         *agent.Runtime
+	cfgMu      sync.RWMutex
+	cfg        config.Config
+	hub        *bus.Hub
+	limiter    *loginRateLimiter
+	preview    *PreviewServer
+	extPreview *PreviewServer
 }
 
 func New(store *storage.Store, rt *agent.Runtime, cfg config.Config, hub *bus.Hub) *Server {
-	return &Server{
+	s := &Server{
 		store:   store,
 		rt:      rt,
 		cfg:     cfg,
 		hub:     hub,
 		limiter: newLoginRateLimiter(),
-		preview: NewPreview(store, cfg),
 	}
+	s.preview = newSameOriginPreview(store, s.config)
+	s.extPreview = newExternalPreview(store, s.config)
+	return s
+}
+
+func (s *Server) config() config.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg
+}
+
+func (s *Server) setConfig(cfg config.Config) {
+	s.cfgMu.Lock()
+	s.cfg = cfg
+	s.cfgMu.Unlock()
+}
+
+// ExternalPreviewHandler returns the preview HTTP handler for the dedicated cross-origin preview port.
+func (s *Server) ExternalPreviewHandler() http.Handler {
+	return s.extPreview.Handler()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -218,35 +239,50 @@ func decode[T any](r *http.Request) (T, error) {
 	if err != nil {
 		return v, err
 	}
-	if len(strings.TrimSpace(string(body))) == 0 {
+	trimmed := strings.TrimSpace(string(body))
+	if len(trimmed) == 0 {
 		return v, nil
+	}
+	// Block CORS-simple text/plain JSON POSTs from untrusted browser origins.
+	if r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if ct != "" && !strings.Contains(ct, "application/json") {
+			return v, errors.New("Content-Type 必须为 application/json")
+		}
 	}
 	err = json.Unmarshal(body, &v)
 	return v, err
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
 	previewPort := ""
-	if _, p, err := net.SplitHostPort(s.cfg.Server.PreviewListen); err == nil {
+	if _, p, err := net.SplitHostPort(cfg.Server.PreviewListen); err == nil {
 		previewPort = p
 	}
-	provider := s.cfg.Provider
+	provider := cfg.Provider
 	if s.rt != nil {
 		provider = s.rt.SystemStatus().Provider
 	}
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "version": "2.0.0", "time": time.Now().UTC(),
 		"provider": provider, "previewPort": previewPort,
-		"previewOrigin": strings.TrimRight(strings.TrimSpace(s.cfg.Server.PreviewOrigin), "/"),
+		"previewOrigin": strings.TrimRight(strings.TrimSpace(cfg.Server.PreviewOrigin), "/"),
 	})
 }
 
 func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
 	if s.rt == nil {
-		writeJSON(w, 200, map[string]any{"provider": s.cfg.Provider})
+		writeJSON(w, 200, map[string]any{"provider": cfg.Provider})
 		return
 	}
-	writeJSON(w, 200, s.rt.SystemStatus())
+	st := s.rt.SystemStatus()
+	if !s.principal(r).IsAdmin {
+		st.AgyResolvedPath = ""
+		st.CLIResolvedPath = ""
+	}
+	writeJSON(w, 200, st)
 }
 
 func (s *Server) handleSystemModels(w http.ResponseWriter, r *http.Request) {
@@ -255,6 +291,9 @@ func (s *Server) handleSystemModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := r.URL.Query().Get("refresh") == "1"
+	if force && !s.requireAdmin(w, r) {
+		return
+	}
 	writeJSON(w, 200, s.rt.ListModels(r.Context(), force))
 }
 
@@ -262,7 +301,7 @@ func (s *Server) showActivityTrace() bool {
 	if s.rt != nil {
 		return s.rt.Config().CLI.ShowActivityTrace
 	}
-	return s.cfg.CLI.ShowActivityTrace
+	return s.config().CLI.ShowActivityTrace
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -334,18 +373,35 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		cfg.CLI.AuthMode = *in.CLIAuthMode
 	}
 	if in.CoordinatorModel != nil && strings.TrimSpace(*in.CoordinatorModel) != "" {
+		if !agent.IsValidModelName(*in.CoordinatorModel) {
+			writeJSON(w, 400, map[string]string{"error": "协调器模型标识包含非法字符"})
+			return
+		}
 		cfg.Gemini.CoordinatorModel = strings.TrimSpace(*in.CoordinatorModel)
 	}
 	if in.CuratorModel != nil && strings.TrimSpace(*in.CuratorModel) != "" {
+		if !agent.IsValidModelName(*in.CuratorModel) {
+			writeJSON(w, 400, map[string]string{"error": "整理器模型标识包含非法字符"})
+			return
+		}
 		cfg.Gemini.CuratorModel = strings.TrimSpace(*in.CuratorModel)
 	}
 	if in.CoordinatorThinking != nil {
 		cfg.Gemini.CoordinatorThinking = strings.TrimSpace(*in.CoordinatorThinking)
 	}
-	if in.CLIBinary != nil && strings.TrimSpace(*in.CLIBinary) != "" {
-		cfg.CLI.Binary = strings.TrimSpace(*in.CLIBinary)
+	if in.CLIBinary != nil {
+		bin := strings.TrimSpace(*in.CLIBinary)
+		if bin != "" && bin != "agy" && bin != "gemini" {
+			writeJSON(w, 400, map[string]string{"error": "安全限制：不允许通过 HTTP 修改为自定义可执行文件路径"})
+			return
+		}
+		cfg.CLI.Binary = bin
 	}
 	if in.CLIModel != nil {
+		if !agent.IsValidModelName(*in.CLIModel) {
+			writeJSON(w, 400, map[string]string{"error": "会话模型标识包含非法字符"})
+			return
+		}
 		cfg.CLI.Model = strings.TrimSpace(*in.CLIModel)
 	}
 	if in.PermissionPolicy != nil {
@@ -393,10 +449,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	s.cfg = cfg
-	if s.preview != nil {
-		s.preview.cfg = cfg
-	}
+	s.setConfig(cfg)
 	s.handleGetSettings(w, r)
 }
 
@@ -502,7 +555,28 @@ func (s *Server) handleGetStudio(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) requireGlobalMemoryRead(w http.ResponseWriter, r *http.Request) bool {
+	p := s.principal(r)
+	if p.IsAdmin {
+		return true
+	}
+	if p.UserID != "" {
+		if projs, err := s.store.ListProjects(r.Context()); err == nil {
+			for _, prj := range projs {
+				if prj.InheritGlobalMemory && s.projectRole(r.Context(), p, prj.ID) != "" {
+					return true
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "无权访问工作室全局记忆"})
+	return false
+}
+
 func (s *Server) handleGlobalMemories(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGlobalMemoryRead(w, r) {
+		return
+	}
 	if _, err := s.store.EnsureStudioProject(r.Context(), ""); err != nil {
 		writeErr(w, err)
 		return
@@ -519,6 +593,9 @@ func (s *Server) handleGlobalMemories(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGlobalMemoryStats(w http.ResponseWriter, r *http.Request) {
+	if !s.requireGlobalMemoryRead(w, r) {
+		return
+	}
 	if _, err := s.store.EnsureStudioProject(r.Context(), ""); err != nil {
 		writeErr(w, err)
 		return
@@ -840,6 +917,10 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	if mode == "" {
 		mode = domain.ModeWork
 	}
+	if !agent.IsValidModelName(in.Model) {
+		writeJSON(w, 400, map[string]string{"error": "模型标识包含非法字符"})
+		return
+	}
 	th, err := s.rt.CreateSession(r.Context(), projectID, "", title, in.Task, mode, in.Isolated, s.attachmentJSON(r.Context(), projectID, in.AttachmentIDs), in.Model)
 	if err != nil {
 		writeErr(w, err)
@@ -1122,8 +1203,8 @@ func (s *Server) handleSetThreadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model := strings.TrimSpace(in.Model)
-	if len(model) > 120 {
-		writeJSON(w, 400, map[string]string{"error": "模型标识过长"})
+	if !agent.IsValidModelName(model) {
+		writeJSON(w, 400, map[string]string{"error": "模型标识不合法或过长"})
 		return
 	}
 	if err := s.store.SetThreadModel(r.Context(), threadID, model); err != nil {
@@ -1183,10 +1264,9 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireThreadWrite(w, r, threadID); !ok {
 		return
 	}
-	var in struct {
+	in, _ := decode[struct {
 		Resume bool `json:"resume"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&in)
+	}](r)
 	var err error
 	if in.Resume || r.URL.Query().Get("resume") == "1" {
 		err = s.rt.InterruptThread(r.Context(), threadID)
@@ -1315,11 +1395,26 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
+	streamPrincipal := s.principal(r)
+	streamSesTok := extractSessionToken(r)
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
+			// Re-verify session & project access periodically so disabled users or revoked memberships disconnect promptly.
+			if streamPrincipal.AuthKind == "session" && streamSesTok != "" {
+				u, _, err := s.store.ResolveSession(r.Context(), streamSesTok)
+				if err != nil {
+					return
+				}
+				if u.Role != domain.UserRoleAdmin {
+					role, rerr := s.store.ProjectRoleForUser(r.Context(), projectID, u.ID)
+					if rerr != nil || role == "" {
+						return
+					}
+				}
+			}
 			if _, err := fmt.Fprintf(w, "event: ping\ndata: {\"seq\":%d}\n\n", cursor); err != nil {
 				return
 			}
@@ -1482,7 +1577,7 @@ func (s *Server) populateArtifactPreviews(ctx context.Context, arts []domain.Art
 		if err != nil || ver.BlobRef == "" {
 			continue
 		}
-		abs := filepath.Join(s.cfg.Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
+		abs := filepath.Join(s.config().Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
 		info, err := os.Stat(abs)
 		if err != nil || info.Size() == 0 {
 			continue
@@ -1615,13 +1710,16 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	abs := filepath.Join(s.cfg.Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
+	abs := filepath.Join(s.config().Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
 	info, _ := os.Stat(abs)
 	var size int64
 	if info != nil {
 		size = info.Size()
 	}
 	ct := artifactContentType(a.Kind, a.Name, ver.BlobRef)
+	if a.Kind == "file" && isActiveArtifactContentType(ct) {
+		ct = "application/octet-stream"
+	}
 	binary := isBinaryArtifactKind(a.Kind, a.Name, ver.BlobRef) || size > 4<<20
 	content := ""
 	if !binary {
@@ -1640,6 +1738,16 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isActiveArtifactContentType(ct string) bool {
+	low := strings.ToLower(ct)
+	return strings.HasPrefix(low, "text/html") ||
+		strings.HasPrefix(low, "image/svg+xml") ||
+		strings.HasPrefix(low, "application/xhtml+xml") ||
+		strings.HasPrefix(low, "text/xml") ||
+		strings.HasPrefix(low, "application/xml") ||
+		strings.Contains(low, "javascript")
+}
+
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	a, err := s.store.GetArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -1655,7 +1763,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	abs := filepath.Join(s.cfg.Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
+	abs := filepath.Join(s.config().Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
 	f, err := os.Open(abs)
 	if err != nil {
 		http.NotFound(w, r)
@@ -1667,9 +1775,9 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if a.Kind == "html" {
-		w.Header().Set("Content-Security-Policy", "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; frame-ancestors 'self'")
-	}
+	// Always isolate preview in an opaque sandbox origin (without allow-same-origin) so even direct
+	// top-level navigation cannot read AGU session cookies, localStorage, or call authenticated APIs.
+	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'")
 	w.Header().Set("Content-Type", artifactContentType(a.Kind, a.Name, ver.BlobRef))
 	http.ServeContent(w, r, a.Name, info.ModTime(), f)
 }
@@ -1689,7 +1797,7 @@ func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	abs := filepath.Join(s.cfg.Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
+	abs := filepath.Join(s.config().Server.ArtifactDir, filepath.FromSlash(ver.BlobRef))
 	f, err := os.Open(abs)
 	if err != nil {
 		http.NotFound(w, r)
@@ -1701,9 +1809,22 @@ func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", artifactContentType(a.Kind, a.Name, ver.BlobRef))
+	ct := artifactContentType(a.Kind, a.Name, ver.BlobRef)
+	if a.Kind == "file" && isActiveArtifactContentType(ct) {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	if r.URL.Query().Get("download") == "1" {
+	forceDownload := r.URL.Query().Get("download") == "1"
+	if isActiveArtifactContentType(ct) {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		// HTML/XML/JS must always download on /raw (use /preview for sandboxed HTML rendering);
+		// SVG keeps sandbox CSP so <img> renders safely while direct tab navigation cannot run scripts.
+		if !strings.HasPrefix(strings.ToLower(ct), "image/svg+xml") {
+			forceDownload = true
+		}
+	}
+	if forceDownload {
 		fname := filepath.Base(strings.TrimSpace(a.Name))
 		if fname == "" || fname == "." {
 			fname = a.ID + filepath.Ext(ver.BlobRef)
@@ -1985,7 +2106,14 @@ func (s *Server) handleMemoryBody(w http.ResponseWriter, r *http.Request) {
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	targetPID := projectID
 	lookupPath := rawPath
+	p := s.principal(r)
 	if strings.HasPrefix(strings.ToLower(lookupPath), "global:") {
+		if !p.IsAdmin && projectID != domain.StudioProjectID {
+			if prj, perr := s.store.GetProject(r.Context(), projectID); perr != nil || !prj.InheritGlobalMemory {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "该项目未开启全局记忆继承"})
+				return
+			}
+		}
 		targetPID = domain.StudioProjectID
 		lookupPath = strings.TrimSpace(lookupPath[len("global:"):])
 	}
@@ -2025,7 +2153,9 @@ func (s *Server) handleMemoryBody(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if t, err := s.store.GetThread(r.Context(), id); err == nil {
-			sources = append(sources, sourceInfo{ID: t.ID, Title: t.Title, Status: t.Status, UpdatedAt: t.UpdatedAt})
+			if s.projectRole(r.Context(), p, t.ProjectID) != "" {
+				sources = append(sources, sourceInfo{ID: t.ID, Title: t.Title, Status: t.Status, UpdatedAt: t.UpdatedAt})
+			}
 		}
 	}
 	writeJSONWithETag(w, r, map[string]any{"memory": m, "body": body, "sources": sources})
@@ -2239,6 +2369,13 @@ func (s *Server) resolveProjectDiskFile(r *http.Request) (absPath, cleanRel, pre
 		// Allow read-only access to Antigravity CLI session artifact files (e.g. screenshots / HTML
 		// comparison pages saved under ~/.gemini/antigravity-cli/brain/<session-id>/).
 		if bAbs, bSID, bRel, bInfo, ok := resolveBrainArtifactFile(rel); ok {
+			p := s.principal(r)
+			if !p.IsAdmin {
+				th, terr := s.store.GetThreadByCLISessionID(r.Context(), bSID)
+				if terr != nil || th.ProjectID != project.ID {
+					return "", "", "", nil, http.StatusForbidden, "无权访问该会话产物"
+				}
+			}
 			return bAbs, bRel, "/b/" + bSID + "/" + bRel, bInfo, 0, ""
 		}
 		return "", "", "", nil, stCode, msg
@@ -2317,8 +2454,8 @@ func (s *Server) handleProjectFileRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "文件超过 25MB", http.StatusBadRequest)
 		return
 	}
-	if mime, ok := imageMimeType(clean); ok {
-		serveImageWithOptionalThumb(w, r, abs, mime, s.cfg.Server.CacheDir)
+	if imgMime, ok := imageMimeType(clean); ok {
+		serveImageWithOptionalThumb(w, r, abs, imgMime, s.config().Server.CacheDir)
 		return
 	}
 	f, err := os.Open(abs)
@@ -2327,6 +2464,10 @@ func (s *Server) handleProjectFileRaw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer f.Close()
+	if isActiveScriptableExt(filepath.Ext(abs)) {
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(abs)}))
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, filepath.Base(abs), info.ModTime(), f)
 }
@@ -2411,14 +2552,25 @@ func resolveBrainArtifactFile(rawPath string) (absPath, sessionID, cleanRel stri
 		lowSub := strings.ToLower(sub)
 		if strings.HasPrefix(lowSub, ".system_generated/") || lowSub == ".system_generated" ||
 			strings.HasPrefix(lowSub, ".user_uploaded/") || lowSub == ".user_uploaded" ||
-			strings.HasPrefix(lowSub, ".git/") || strings.HasSuffix(lowSub, ".metadata.json") {
+			hasBlockedPathSegment(sub) || strings.HasSuffix(lowSub, ".metadata.json") {
 			return "", "", "", nil, false
 		}
-		fi, err := os.Stat(cand)
-		if err != nil || fi.IsDir() {
+		realRoot, rerr := filepath.EvalSymlinks(filepath.Join(absRoot, sid))
+		if rerr != nil {
 			return "", "", "", nil, false
 		}
-		return cand, sid, sub, fi, true
+		realCand, cerr := filepath.EvalSymlinks(cand)
+		if cerr != nil {
+			return "", "", "", nil, false
+		}
+		if realSub, inside := relWithinRootDir(realRoot, realCand); !inside || hasBlockedPathSegment(realSub) {
+			return "", "", "", nil, false
+		}
+		fi, err := os.Stat(realCand)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+			return "", "", "", nil, false
+		}
+		return realCand, sid, sub, fi, true
 	}
 	return "", "", "", nil, false
 }
@@ -2511,8 +2663,16 @@ func projectLinkedWorktrees(absProjectRoot string) map[string]string {
 		if err != nil {
 			continue
 		}
-		if st, err := os.Stat(wtAbs); err == nil && st.IsDir() {
-			out[ent.Name()] = wtAbs
+		realWt, err := filepath.EvalSymlinks(wtAbs)
+		if err != nil {
+			continue
+		}
+		// Reject filesystem/drive roots from crafted .git/worktrees metadata.
+		if filepath.Dir(realWt) == realWt {
+			continue
+		}
+		if st, err := os.Stat(realWt); err == nil && st.IsDir() {
+			out[ent.Name()] = realWt
 		}
 	}
 	return out
@@ -2555,6 +2715,10 @@ func resolveLinkedWorktreeFile(absProjectRoot, rawPath string) (absPath, wtName,
 	if err != nil {
 		return "", "", "", nil, false
 	}
+	realCand, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return "", "", "", nil, false
+	}
 	wts := projectLinkedWorktrees(absProjectRoot)
 	if len(wts) == 0 {
 		return "", "", "", nil, false
@@ -2566,20 +2730,18 @@ func resolveLinkedWorktreeFile(absProjectRoot, rawPath string) (absPath, wtName,
 	sort.Strings(names)
 	for _, name := range names {
 		wtDir := wts[name]
-		clean, inside := relWithinRootDir(wtDir, cand)
+		clean, inside := relWithinRootDir(wtDir, realCand)
 		if !inside {
 			continue
 		}
-		low := strings.ToLower(clean)
-		if low == ".git" || strings.HasPrefix(low, ".git/") ||
-			low == ".local" || strings.HasPrefix(low, ".local/") {
+		if hasBlockedPathSegment(clean) {
 			return "", "", "", nil, false
 		}
-		fi, err := os.Stat(cand)
-		if err != nil || fi.IsDir() {
+		fi, err := os.Stat(realCand)
+		if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
 			return "", "", "", nil, false
 		}
-		return cand, name, clean, fi, true
+		return realCand, name, clean, fi, true
 	}
 	return "", "", "", nil, false
 }
@@ -2630,9 +2792,16 @@ func resolveProjectFilePath(absRoot, rawPath string) (absPath string, cleanRel s
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", "", 403, "路径超出项目目录"
 	}
-	if clean == ".git" || strings.HasPrefix(clean, ".git/") ||
-		clean == ".local" || strings.HasPrefix(clean, ".local/") {
+	if hasBlockedPathSegment(clean) {
 		return "", "", 403, "该路径不允许打开"
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
+		if realCand, cerr := filepath.EvalSymlinks(cand); cerr == nil {
+			if realRel, inside := relWithinRootDir(realRoot, realCand); !inside || hasBlockedPathSegment(realRel) {
+				return "", "", 403, "路径超出项目目录"
+			}
+			cand = realCand
+		}
 	}
 	return cand, clean, 0, ""
 }
@@ -2788,10 +2957,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+(2<<20))
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeJSON(w, 400, map[string]string{"error": "解析上传失败"})
+		writeJSON(w, 400, map[string]string{"error": "解析上传失败或文件超过 50MB 上限"})
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "缺少 file 字段"})
@@ -2816,7 +2991,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	mimeType := detectUploadMime(head, ext, header.Header.Get("Content-Type"))
 
 	rel := filepath.Join(projectID, newUploadID()+ext)
-	abs := filepath.Join(s.cfg.Server.UploadDir, rel)
+	abs := filepath.Join(s.config().Server.UploadDir, rel)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		writeErr(w, err)
 		return
@@ -2844,10 +3019,11 @@ func (s *Server) handleServeUpload(w http.ResponseWriter, r *http.Request) {
 	if !s.requireProjectRead(w, r, u.ProjectID) {
 		return
 	}
-	abs := filepath.Join(s.cfg.Server.UploadDir, filepath.FromSlash(u.Path))
+	cfg := s.config()
+	abs := filepath.Join(cfg.Server.UploadDir, filepath.FromSlash(u.Path))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if isInlineImageMime(u.Mime) {
-		serveImageWithOptionalThumb(w, r, abs, u.Mime, s.cfg.Server.CacheDir)
+		serveImageWithOptionalThumb(w, r, abs, u.Mime, cfg.Server.CacheDir)
 		return
 	}
 	info, err := os.Stat(abs)
@@ -2890,24 +3066,27 @@ func (s *Server) attachmentJSON(ctx context.Context, projectID string, ids []str
 }
 
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
-	webDir := s.cfg.Server.WebDir
-	clean := filepath.Clean(r.URL.Path)
+	webDir := s.config().Server.WebDir
+	rawPath := strings.ReplaceAll(r.URL.Path, "\\", "/")
+	clean := filepath.ToSlash(filepath.Clean("/" + rawPath))
 	if clean == "/" || clean == "." {
 		clean = "/index.html"
 	}
-	target := filepath.Join(webDir, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
-	if info, err := os.Stat(target); err == nil && !info.IsDir() {
-		slashClean := filepath.ToSlash(clean)
-		if strings.HasSuffix(strings.ToLower(target), ".html") {
-			w.Header().Set("Cache-Control", "no-cache")
-		} else if strings.HasPrefix(slashClean, "/assets/") {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	absWebDir, _ := filepath.Abs(webDir)
+	target := filepath.Join(absWebDir, filepath.FromSlash(strings.TrimPrefix(clean, "/")))
+	if _, inside := relWithinRootDir(absWebDir, target); inside {
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			if strings.HasSuffix(strings.ToLower(target), ".html") {
+				w.Header().Set("Cache-Control", "no-cache")
+			} else if strings.HasPrefix(clean, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			http.ServeFile(w, r, target)
+			return
 		}
-		http.ServeFile(w, r, target)
-		return
 	}
 	// SPA fallback to index.html for client-side routes
-	index := filepath.Join(webDir, "index.html")
+	index := filepath.Join(absWebDir, "index.html")
 	if _, err := os.Stat(index); err == nil {
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFile(w, r, index)

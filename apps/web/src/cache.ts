@@ -52,7 +52,7 @@ class AguSWRCache {
   private threadDiffs = new Map<string, ThreadDiff>();
   private diffAt = new Map<string, number>();
   private contextData = new Map<string, CachedContextData>();
-  private artifacts = new Map<string, { artifact: Artifact; content: string }>();
+  private artifacts = new Map<string, { artifact: Artifact; content: string; mime?: string }>();
   private files = new Map<string, CachedFileView>();
 
   private inflightProjects = new Map<string, Promise<ProjectDetail>>();
@@ -342,11 +342,11 @@ class AguSWRCache {
 
   // ---------- Artifacts & Files ----------
 
-  getArtifact(id: string): { artifact: Artifact; content: string } | undefined {
+  getArtifact(id: string): { artifact: Artifact; content: string; mime?: string } | undefined {
     return this.artifacts.get(id);
   }
 
-  setArtifact(id: string, data: { artifact: Artifact; content: string }) {
+  setArtifact(id: string, data: { artifact: Artifact; content: string; mime?: string }) {
     this.artifacts.set(id, data);
   }
 

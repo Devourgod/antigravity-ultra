@@ -310,7 +310,14 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 					Criteria string `json:"criteria"`
 				}
 				_ = json.Unmarshal([]byte(call.Function.Arguments), &in)
-				th, err := r.SpawnVerify(ctx, in.ThreadID, in.Criteria)
+				targetTh, err := r.store.GetThread(ctx, strings.TrimSpace(in.ThreadID))
+				if err != nil || (!isStudio && targetTh.ProjectID != project.ID) {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "verify", Content: "拉起验收失败: 目标会话不存在或不属于当前项目",
+					})
+					continue
+				}
+				th, err := r.SpawnVerify(ctx, targetTh.ID, in.Criteria)
 				if err != nil {
 					toolResults = append(toolResults, providers.Message{
 						Role: "tool", ToolCallID: call.ID, ToolName: "verify", Content: "拉起验收失败: " + err.Error(),
@@ -371,6 +378,12 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				_ = json.Unmarshal([]byte(call.Function.Arguments), &in)
 				targetPID := project.ID
 				if strings.EqualFold(strings.TrimSpace(in.Scope), "global") {
+					if !isStudio {
+						toolResults = append(toolResults, providers.Message{
+							Role: "tool", ToolCallID: call.ID, ToolName: "write_memory", Content: "仅工作室总控可写入全局公共记忆。",
+						})
+						continue
+					}
 					if _, err := r.store.EnsureStudioProject(ctx, ""); err == nil {
 						targetPID = domain.StudioProjectID
 					}
@@ -428,12 +441,24 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				})
 
 			case "list_projects":
+				if !isStudio {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "list_projects", Content: "仅工作室总控可查看全部项目。",
+					})
+					continue
+				}
 				toolResults = append(toolResults, providers.Message{
 					Role: "tool", ToolCallID: call.ID, ToolName: "list_projects",
 					Content: r.buildStudioPortfolioSummary(ctx),
 				})
 
 			case "create_project":
+				if !isStudio {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "create_project", Content: "仅工作室总控可创建新项目。",
+					})
+					continue
+				}
 				var in struct {
 					Name                string `json:"name"`
 					Root                string `json:"root"`
@@ -492,6 +517,12 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				})
 
 			case "dispatch_to_project":
+				if !isStudio {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "dispatch_to_project", Content: "仅工作室总控可跨项目派发任务。",
+					})
+					continue
+				}
 				var in struct {
 					ProjectID string `json:"project_id"`
 					Title     string `json:"title"`
@@ -553,6 +584,12 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				}
 
 			case "read_project_memory":
+				if !isStudio {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "read_project_memory", Content: "仅工作室总控可跨项目读取其他项目记忆。",
+					})
+					continue
+				}
 				var in struct {
 					ProjectID string `json:"project_id"`
 					Path      string `json:"path"`
@@ -586,6 +623,12 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				}
 
 			case "promote_memory_to_global":
+				if !isStudio {
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "promote_memory_to_global", Content: "仅工作室总控可将记忆提升为全局公共记忆。",
+					})
+					continue
+				}
 				var in struct {
 					ProjectID  string `json:"project_id"`
 					Path       string `json:"path"`

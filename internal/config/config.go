@@ -67,7 +67,8 @@ type ServerConfig struct {
 	ArtifactDir   string `json:"artifactDir"`
 	UploadDir     string `json:"uploadDir"`
 	CacheDir      string `json:"cacheDir,omitempty"`
-	Token         string `json:"token,omitempty"`
+	Token         string `json:"-"`
+	InternalToken string `json:"-"`
 	SkillsDir     string `json:"skillsDir"`
 	WorktreeDir   string `json:"worktreeDir"`
 	PreviewListen string `json:"previewListen"`

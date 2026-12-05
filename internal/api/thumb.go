@@ -85,8 +85,21 @@ func ensureThumbnail(absPath string, info os.FileInfo, maxW int, cacheDir string
 	if err != nil {
 		return "", false
 	}
+	defer f.Close()
+	imgCfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return "", false
+	}
+	const maxThumbDim = 10000
+	const maxThumbPixels = 50_000_000
+	if imgCfg.Width <= 0 || imgCfg.Height <= 0 || imgCfg.Width > maxThumbDim || imgCfg.Height > maxThumbDim ||
+		int64(imgCfg.Width)*int64(imgCfg.Height) > maxThumbPixels || imgCfg.Width <= maxW {
+		return "", false
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		return "", false
+	}
 	img, _, err := image.Decode(f)
-	_ = f.Close()
 	if err != nil {
 		return "", false
 	}

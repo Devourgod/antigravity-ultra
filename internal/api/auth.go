@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -35,54 +36,119 @@ func newLoginRateLimiter() *loginRateLimiter {
 	return &loginRateLimiter{attempts: map[string][]time.Time{}}
 }
 
-func (l *loginRateLimiter) allow(ip string) bool {
+func (l *loginRateLimiter) pruneLocked(cutoff time.Time) {
+	for k, list := range l.attempts {
+		kept := list[:0]
+		for _, ts := range list {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.attempts, k)
+		} else {
+			l.attempts[k] = kept
+		}
+	}
+}
+
+func (l *loginRateLimiter) allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := time.Now().Add(-5 * time.Minute)
-	kept := l.attempts[ip][:0]
-	for _, ts := range l.attempts[ip] {
+	if len(l.attempts) > 1024 {
+		l.pruneLocked(cutoff)
+	}
+	kept := l.attempts[key][:0]
+	for _, ts := range l.attempts[key] {
 		if ts.After(cutoff) {
 			kept = append(kept, ts)
 		}
 	}
-	l.attempts[ip] = kept
+	if len(kept) == 0 {
+		delete(l.attempts, key)
+		return true
+	}
+	l.attempts[key] = kept
 	return len(kept) < 10
 }
 
-func (l *loginRateLimiter) recordFailure(ip string) {
+func (l *loginRateLimiter) recordFailure(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.attempts[ip] = append(l.attempts[ip], time.Now())
+	if len(l.attempts) >= 4096 {
+		l.pruneLocked(time.Now().Add(-5 * time.Minute))
+		if len(l.attempts) >= 4096 {
+			// Evict oldest map entry defensively under flood.
+			for k := range l.attempts {
+				delete(l.attempts, k)
+				break
+			}
+		}
+	}
+	l.attempts[key] = append(l.attempts[key], time.Now())
 }
 
-func (l *loginRateLimiter) reset(ip string) {
+func (l *loginRateLimiter) reset(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.attempts, ip)
+	delete(l.attempts, key)
+}
+
+func isTrustedProxyAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
 }
 
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		if idx := strings.IndexByte(xff, ','); idx > 0 {
-			xff = strings.TrimSpace(xff[:idx])
-		}
-		if xff != "" {
-			return xff
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
-	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil && host != "" {
-		return host
+	if err != nil || host == "" {
+		host = r.RemoteAddr
 	}
-	return r.RemoteAddr
+	// Only honor forwarded headers when the direct peer is a local/private reverse proxy.
+	// Use CF-Connecting-IP or the rightmost X-Forwarded-For hop added by the proxy.
+	if isTrustedProxyAddr(r.RemoteAddr) {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			return cf
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand != "" {
+					return cand
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			return xri
+		}
+	}
+	return host
+}
+
+func hasProxyHeaders(r *http.Request) bool {
+	for _, h := range []string{
+		"X-Forwarded-For", "X-Real-IP", "Forwarded",
+		"CF-Connecting-IP", "True-Client-IP", "X-Forwarded-Host", "X-Forwarded-Proto",
+	} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackRequest(r *http.Request) bool {
 	// If coming through a reverse proxy, never treat as direct loopback.
-	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("CF-Connecting-IP") != "" {
+	if hasProxyHeaders(r) {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -91,6 +157,55 @@ func isLoopbackRequest(r *http.Request) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	return ip != nil && ip.IsLoopback()
+}
+
+func isLocalOrPrivateHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return true
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.ToLower(strings.Trim(h, "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func originMatchesRequest(r *http.Request, rawOrigin string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	expectedScheme := "http"
+	if isHTTPSRequest(r) {
+		expectedScheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, expectedScheme) {
+		return false
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" && isTrustedProxyAddr(r.RemoteAddr) {
+		if idx := strings.IndexByte(fwdHost, ','); idx > 0 {
+			fwdHost = strings.TrimSpace(fwdHost[:idx])
+		}
+		if strings.EqualFold(u.Host, fwdHost) {
+			return true
+		}
+	}
+	return strings.EqualFold(u.Host, reqHost)
+}
+
+func isStateChangingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
 }
 
 func isHTTPSRequest(r *http.Request) bool {
@@ -176,11 +291,26 @@ func (s *Server) resolvePrincipal(r *http.Request) (Principal, bool, bool) {
 		}
 	}
 
-	// 2. Machine token (X-AGU-Token / ?token= / agu_token):
+	// 2. Internal loopback token (always generated at startup for `agu mcp-serve` even in loopback + multi-user mode).
+	cfg := s.config()
+	if internalTok := strings.TrimSpace(cfg.Server.InternalToken); internalTok != "" {
+		hdrTok := strings.TrimSpace(r.Header.Get("X-AGU-Token"))
+		if isLoopbackRequest(r) && constantTimeEquals(hdrTok, internalTok) {
+			return Principal{
+				Username:    "system",
+				DisplayName: "系统",
+				Role:        domain.UserRoleAdmin,
+				IsAdmin:     true,
+				AuthKind:    "token",
+			}, true, hasUsers
+		}
+	}
+
+	// 3. Machine token (X-AGU-Token / ?token= / agu_token):
 	//    - Before multi-user accounts exist: works across LAN/local just like before.
 	//    - Once multi-user accounts exist: ONLY honored via X-AGU-Token header on direct loopback
 	//      (so internal `agu mcp-serve` and local CLI continue to work while remote users MUST log in).
-	serverToken := strings.TrimSpace(s.cfg.Server.Token)
+	serverToken := strings.TrimSpace(cfg.Server.Token)
 	if serverToken != "" {
 		if hasUsers {
 			hdrTok := strings.TrimSpace(r.Header.Get("X-AGU-Token"))
@@ -207,8 +337,11 @@ func (s *Server) resolvePrincipal(r *http.Request) (Principal, bool, bool) {
 		return Principal{}, false, hasUsers
 	}
 
-	// 3. No users and no server token (pure localhost mode): open local admin.
+	// 4. No users and no server token (pure localhost mode): open local admin (block DNS rebinding).
 	if !hasUsers {
+		if isLoopbackRequest(r) && !isLocalOrPrivateHost(r.Host) {
+			return Principal{}, false, hasUsers
+		}
 		return Principal{
 			Username:    "local-admin",
 			DisplayName: "本地管理员",
@@ -234,9 +367,21 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
 		path := r.URL.Path
+		cfg := s.config()
+		// Block cross-origin / cross-port / same-site sibling CSRF on all state-changing API requests.
+		if strings.HasPrefix(path, "/api/") && isStateChangingMethod(r.Method) {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "拒绝跨源状态变更请求"})
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !originMatchesRequest(r, origin) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "请求来源不匹配"})
+				return
+			}
+		}
 		// Legacy ?token= capture cookie when single-user LAN mode is active.
-		if (path == "/" || path == "/index.html") && strings.TrimSpace(s.cfg.Server.Token) != "" {
-			if q := strings.TrimSpace(r.URL.Query().Get("token")); constantTimeEquals(q, strings.TrimSpace(s.cfg.Server.Token)) {
+		if (path == "/" || path == "/index.html") && strings.TrimSpace(cfg.Server.Token) != "" {
+			if q := strings.TrimSpace(r.URL.Query().Get("token")); constantTimeEquals(q, strings.TrimSpace(cfg.Server.Token)) {
 				http.SetCookie(w, &http.Cookie{
 					Name: "agu_token", Value: q, Path: "/",
 					MaxAge: 30 * 24 * 3600, HttpOnly: true, Secure: isHTTPSRequest(r), SameSite: http.SameSiteLaxMode,
@@ -339,17 +484,18 @@ func (s *Server) requireThreadWrite(w http.ResponseWriter, r *http.Request, thre
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	p, ok, hasUsers := s.resolvePrincipal(r)
+	cfg := s.config()
 	previewPort := ""
-	if _, port, err := net.SplitHostPort(s.cfg.Server.PreviewListen); err == nil {
+	if _, port, err := net.SplitHostPort(cfg.Server.PreviewListen); err == nil {
 		previewPort = port
 	}
 	resp := map[string]any{
 		"authEnabled":     hasUsers,
-		"tokenRequired":   !hasUsers && strings.TrimSpace(s.cfg.Server.Token) != "",
+		"tokenRequired":   !hasUsers && strings.TrimSpace(cfg.Server.Token) != "",
 		"authenticated":   ok,
 		"samePortPreview": true,
 		"previewPort":     previewPort,
-		"previewOrigin":   strings.TrimRight(strings.TrimSpace(s.cfg.Server.PreviewOrigin), "/"),
+		"previewOrigin":   strings.TrimRight(strings.TrimSpace(cfg.Server.PreviewOrigin), "/"),
 	}
 	if ok {
 		resp["user"] = p
@@ -358,6 +504,10 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	if isLoopbackRequest(r) && !isLocalOrPrivateHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "非法 Host 请求"})
+		return
+	}
 	count, err := s.store.CountUsers(r.Context())
 	if err != nil {
 		writeErr(w, err)
@@ -368,7 +518,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// If a server token is configured, require either the token or loopback to prevent public hijacking.
-	serverTok := strings.TrimSpace(s.cfg.Server.Token)
+	serverTok := strings.TrimSpace(s.config().Server.Token)
 	if serverTok != "" && !isLoopbackRequest(r) && !constantTimeEquals(extractLegacyToken(r), serverTok) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "首次初始化管理员需要提供本机访问令牌"})
 		return
@@ -382,8 +532,12 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
 		return
 	}
-	u, err := s.store.CreateUser(r.Context(), in.Username, in.DisplayName, in.Password, domain.UserRoleAdmin)
+	u, err := s.store.CreateInitialAdmin(r.Context(), in.Username, in.DisplayName, in.Password)
 	if err != nil {
+		if errors.Is(err, storage.ErrUserExists) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "系统已初始化管理员，请直接登录"})
+			return
+		}
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
@@ -402,8 +556,8 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
-	if !s.limiter.allow(ip) {
+	ipKey := "ip:" + clientIP(r)
+	if !s.limiter.allow(ipKey) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "登录失败次数过多，请 5 分钟后再试"})
 		return
 	}
@@ -415,9 +569,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
 		return
 	}
+	userKey := "user:" + strings.ToLower(strings.TrimSpace(in.Username))
+	if userKey != "user:" && !s.limiter.allow(userKey) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "该账号登录失败次数过多，请 5 分钟后再试"})
+		return
+	}
 	u, err := s.store.AuthenticateUser(r.Context(), in.Username, in.Password)
 	if err != nil {
-		s.limiter.recordFailure(ip)
+		s.limiter.recordFailure(ipKey)
+		if userKey != "user:" {
+			s.limiter.recordFailure(userKey)
+		}
 		status := http.StatusUnauthorized
 		if errors.Is(err, storage.ErrUserDisabled) {
 			status = http.StatusForbidden
@@ -425,7 +587,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.limiter.reset(ip)
+	s.limiter.reset(ipKey)
+	if userKey != "user:" {
+		s.limiter.reset(userKey)
+	}
 	rawSes, err := s.store.CreateSession(r.Context(), u.ID, clipText(r.UserAgent(), 80), 30*24*time.Hour)
 	if err != nil {
 		writeErr(w, err)
@@ -454,6 +619,11 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "当前未以账号登录"})
 		return
 	}
+	pwKey := "pw:" + p.UserID
+	if !s.limiter.allow(pwKey) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "密码验证失败次数过多，请 5 分钟后再试"})
+		return
+	}
 	in, err := decode[struct {
 		CurrentPassword string `json:"currentPassword"`
 		NewPassword     string `json:"newPassword"`
@@ -463,12 +633,18 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := s.store.AuthenticateUser(r.Context(), p.Username, in.CurrentPassword); err != nil {
+		s.limiter.recordFailure(pwKey)
 		writeJSON(w, 401, map[string]string{"error": "当前密码不正确"})
 		return
 	}
+	s.limiter.reset(pwKey)
 	if _, err := s.store.UpdateUser(r.Context(), p.UserID, nil, nil, nil, &in.NewPassword); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
+	}
+	// UpdateUser revoked all prior sessions; issue a fresh session for this active browser.
+	if rawSes, err := s.store.CreateSession(r.Context(), p.UserID, clipText(r.UserAgent(), 80), 30*24*time.Hour); err == nil {
+		s.setSessionCookie(w, r, rawSes)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

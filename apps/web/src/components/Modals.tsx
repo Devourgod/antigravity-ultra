@@ -1281,7 +1281,7 @@ export function LibraryModal({
 }
 
 export type ViewerState =
-  | { kind: 'artifact'; artifact: Artifact; content: string }
+  | { kind: 'artifact'; artifact: Artifact; content: string; mime?: string }
   | {
       kind: 'file';
       path: string;
@@ -1596,7 +1596,10 @@ export function ViewerModal({
   const isPdfArtifact =
     state.kind === 'artifact' &&
     state.artifact.kind === 'file' &&
-    /\.pdf$/i.test(state.artifact.name);
+    (state.mime ? state.mime === 'application/pdf' : /\.pdf$/i.test(state.artifact.name));
+  const isSvgArtifact =
+    state.kind === 'artifact' &&
+    (state.mime === 'image/svg+xml' || /\.svg$/i.test(state.artifact.name));
   const isBinaryFileArtifact =
     state.kind === 'artifact' &&
     state.artifact.kind === 'file' &&
@@ -1609,12 +1612,20 @@ export function ViewerModal({
   const supportsHtmlToggle =
     (isHtmlArtifact && state.kind === 'artifact' && state.content.length > 0) ||
     (isHtmlFile && state.kind === 'file' && state.body.length > 0);
+  const isCrossOriginUrl = (target?: string): boolean => {
+    if (!target) return false;
+    try {
+      return new URL(target, window.location.origin).origin !== window.location.origin;
+    } catch {
+      return false;
+    }
+  };
   const externalUrl =
     state.kind === 'url'
       ? withToken(state.url)
       : isHtmlArtifact
         ? withToken(`/api/artifacts/${state.artifact.id}/preview`)
-        : isImageArtifact || isAudioArtifact || isVideoArtifact || isPdfArtifact
+        : (isImageArtifact && !isSvgArtifact) || isAudioArtifact || isVideoArtifact || isPdfArtifact
           ? artifactRawUrl
           : isHtmlFile && state.kind === 'file' && state.previewUrl
             ? withToken(state.previewUrl)
@@ -1878,7 +1889,7 @@ export function ViewerModal({
                   src={withToken(state.url)}
                   allowFullScreen
                   sandbox={
-                    state.sameOrigin
+                    state.sameOrigin && isCrossOriginUrl(state.url)
                       ? 'allow-scripts allow-forms allow-popups allow-same-origin'
                       : 'allow-scripts allow-forms allow-popups'
                   }
@@ -1897,7 +1908,11 @@ export function ViewerModal({
                   title={state.path}
                   src={withToken(state.previewUrl)}
                   allowFullScreen
-                  sandbox="allow-scripts allow-forms allow-popups allow-same-origin"
+                  sandbox={
+                    isCrossOriginUrl(state.previewUrl)
+                      ? 'allow-scripts allow-forms allow-popups allow-same-origin'
+                      : 'allow-scripts allow-forms allow-popups'
+                  }
                   className="w-full h-full border-0 bg-white"
                 />
               ) : isImageArtifact && artifactRawUrl ? (
@@ -1933,6 +1948,7 @@ export function ViewerModal({
                 <iframe
                   title={state.artifact.name}
                   src={artifactRawUrl}
+                  sandbox="allow-same-origin"
                   className="w-full h-full border-0 bg-white"
                 />
               ) : isBinaryFileArtifact ? (

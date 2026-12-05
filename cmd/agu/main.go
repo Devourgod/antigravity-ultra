@@ -110,6 +110,11 @@ func serve(args []string) error {
 		}
 		cfg.Server.Token = token
 	}
+	internalBuf := make([]byte, 24)
+	if _, err := rand.Read(internalBuf); err != nil {
+		return err
+	}
+	cfg.Server.InternalToken = hex.EncodeToString(internalBuf)
 	if *webDir != "" {
 		cfg.Server.WebDir = *webDir
 	}
@@ -196,7 +201,7 @@ func serve(args []string) error {
 	}
 	preview := &http.Server{
 		Addr:              previewAddr,
-		Handler:           api.NewPreview(store, cfg).Handler(),
+		Handler:           app.ExternalPreviewHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

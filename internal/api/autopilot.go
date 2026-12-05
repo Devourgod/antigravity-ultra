@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"agu/internal/agent"
 	"agu/internal/domain"
 	"agu/internal/storage"
 )
@@ -83,6 +84,10 @@ func (s *Server) handleStartAutopilot(w http.ResponseWriter, r *http.Request) {
 	reviewEvery := 1
 	if in.ReviewEvery != nil {
 		reviewEvery = *in.ReviewEvery
+	}
+	if !agent.IsValidModelName(in.Model) {
+		writeJSON(w, 400, map[string]string{"error": "模型标识包含非法字符"})
+		return
 	}
 	ap, err := s.rt.StartAutopilot(r.Context(), storage.AutopilotInput{
 		ProjectID:       projectID,

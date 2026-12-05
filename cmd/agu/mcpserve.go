@@ -46,9 +46,13 @@ func runMCP(args []string) error {
 			r = "standard"
 		}
 	}
+	tok := strings.TrimSpace(*token)
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("AGU_MCP_TOKEN"))
+	}
 	s := &mcpServer{
 		base:    strings.TrimRight(*server, "/"),
-		token:   *token,
+		token:   tok,
 		project: *project,
 		thread:  *thread,
 		role:    r,
@@ -256,6 +260,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return fmt.Sprintf("# %s (v%d)\n适用：%s\n\n%s", res.Memory.Title, res.Memory.Version, res.Memory.AppliesWhen, res.Body), false
 
 	case "agu_write_memory":
+		if s.role == "autopilot-review" {
+			return "只读体验官会话禁止写入记忆。", true
+		}
 		var in struct {
 			Path        string `json:"path"`
 			Title       string `json:"title"`
@@ -265,6 +272,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 			Scope       string `json:"scope"`
 		}
 		_ = json.Unmarshal(args, &in)
+		if strings.EqualFold(strings.TrimSpace(in.Scope), "global") && s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可写入全局公共记忆。", true
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"path": in.Path, "title": in.Title, "appliesWhen": in.AppliesWhen,
 			"body": in.Body, "pinned": in.Pinned, "scope": in.Scope,
@@ -280,6 +290,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return "已写入项目记忆：" + in.Path, false
 
 	case "agu_list_projects":
+		if s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可列出全部项目。", true
+		}
 		var res struct {
 			Projects []struct {
 				ID           string `json:"id"`
@@ -308,6 +321,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return b.String(), false
 
 	case "agu_create_project":
+		if s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可创建项目。", true
+		}
 		var in struct {
 			Name                string `json:"name"`
 			Root                string `json:"root"`
@@ -392,6 +408,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return "决定卡已创建并展示给用户。请结束本轮并等待用户拍板，用户选择后 AGU 会自动恢复会话。", false
 
 	case "agu_spawn_session":
+		if s.role != "standard" && s.role != "studio" {
+			return "当前会话角色不允许派生新工作会话。", true
+		}
 		var in struct {
 			Title     string `json:"title"`
 			Task      string `json:"task"`
@@ -423,6 +442,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return fmt.Sprintf("已在项目 %s 启动工作会话 %s「%s」（模式：%s，状态：%s）。可用 agu_inspect_session 追踪进度或 agu_send_session_message 后续沟通。", th.ProjectID, th.ID, th.Title, th.Mode, th.Status), false
 
 	case "agu_list_sessions":
+		if s.role != "standard" && s.role != "studio" {
+			return "当前会话角色不允许列出会话列表。", true
+		}
 		var in struct {
 			ProjectID       string `json:"project_id"`
 			IncludeResolved bool   `json:"include_resolved"`
@@ -457,6 +479,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return b.String(), false
 
 	case "agu_inspect_session":
+		if s.role != "standard" && s.role != "studio" {
+			return "当前会话角色不允许查看其他会话详情。", true
+		}
 		var in struct {
 			ThreadID string `json:"thread_id"`
 		}
@@ -510,6 +535,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return b.String(), false
 
 	case "agu_send_session_message":
+		if s.role != "standard" && s.role != "studio" {
+			return "当前会话角色不允许向其他会话发消息。", true
+		}
 		var in struct {
 			ThreadID  string `json:"thread_id"`
 			ProjectID string `json:"project_id"`
@@ -556,6 +584,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return fmt.Sprintf("已向项目 %s 的协调器（管家）发送消息。", target), false
 
 	case "agu_start_autopilot":
+		if s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可启动通宵值守。", true
+		}
 		var in struct {
 			ProjectID     string  `json:"project_id"`
 			Title         string  `json:"title"`
@@ -606,6 +637,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 			ap.ProjectName, ap.ProjectID, ap.ID, ap.Title, ap.DurationMinutes, ap.DeadlineAt, ap.MaxRounds, ap.ReviewEvery), false
 
 	case "agu_list_autopilots":
+		if s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可查询全局值守任务。", true
+		}
 		var in struct {
 			ProjectID string `json:"project_id"`
 		}
@@ -650,6 +684,9 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return b.String(), false
 
 	case "agu_stop_autopilot":
+		if s.role != "studio" && s.project != "prj_studio_hq" {
+			return "仅工作室总控会话可停止通宵值守。", true
+		}
 		var in struct {
 			AutopilotID string `json:"autopilot_id"`
 		}

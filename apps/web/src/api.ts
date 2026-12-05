@@ -64,11 +64,54 @@ export function setAuthToken(token: string) {
   }
 }
 
+let allowedTokenOrigins = new Set<string>();
+
+export function setAllowedTokenOrigins(origins: string[]): void {
+  const next = new Set<string>();
+  for (const raw of origins) {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) continue;
+    try {
+      next.add(new URL(trimmed, window.location.origin).origin);
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  allowedTokenOrigins = next;
+}
+
+export function isTrustedAppOrigin(url: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    if (parsed.origin === window.location.origin) return true;
+    return allowedTokenOrigins.has(parsed.origin);
+  } catch {
+    return false;
+  }
+}
+
 export function withToken(url: string): string {
   const t = authToken();
   if (!t || !url) return url;
-  if (url.includes('token=')) return url;
-  return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(t)}`;
+  // Never append AGU access tokens to untrusted third-party origins or data:/blob: URLs.
+  if (/^(data:|blob:|mailto:|javascript:)/i.test(url.trim())) return url;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    if (parsed.origin !== window.location.origin && !allowedTokenOrigins.has(parsed.origin)) {
+      return url;
+    }
+    if (!parsed.searchParams.has('token')) {
+      parsed.searchParams.set('token', t);
+    }
+    // Preserve relative paths when caller passed a same-origin relative URL.
+    if (url.startsWith('/') && !url.startsWith('//')) {
+      return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
 }
 
 export function withThumb(url: string, width = 480): string {
@@ -272,7 +315,9 @@ export const api = {
 
   listArtifacts: (projectId: string) => request<Artifact[]>(`/api/projects/${projectId}/artifacts`),
   getArtifact: (id: string) =>
-    request<{ artifact: Artifact; content: string }>(`/api/artifacts/${id}`),
+    request<{ artifact: Artifact; content: string; mime?: string; binary?: boolean; size?: number; rawUrl?: string }>(
+      `/api/artifacts/${encodeURIComponent(id)}`,
+    ),
 
   listMemories: (projectId: string) => request<Memory[]>(`/api/projects/${projectId}/memories`),
   getMemoryStats: (projectId: string) => request<MemoryStats>(`/api/projects/${projectId}/memories/stats`),
