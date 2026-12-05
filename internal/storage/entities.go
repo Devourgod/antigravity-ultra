@@ -334,6 +334,19 @@ func (s *Store) GetThread(ctx context.Context, id string) (domain.Thread, error)
 	return t, err
 }
 
+func (s *Store) GetThreadByCLISessionID(ctx context.Context, cliSessionID string) (domain.Thread, error) {
+	sid := strings.TrimSpace(cliSessionID)
+	if sid == "" {
+		return domain.Thread{}, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx, `SELECT `+threadCols+` FROM threads WHERE cli_session_id = ? ORDER BY updated_at DESC LIMIT 1`, sid)
+	t, err := scanThread(row)
+	if err == sql.ErrNoRows {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
 func (s *Store) ListThreads(ctx context.Context, projectID string, includeResolved bool) ([]domain.Thread, error) {
 	q := `SELECT ` + threadCols + ` FROM threads WHERE project_id = ? AND kind = 'session'`
 	if !includeResolved {

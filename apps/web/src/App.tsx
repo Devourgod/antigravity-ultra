@@ -23,7 +23,15 @@ import type {
   ThreadStatus,
   Todo,
 } from './types';
-import { api, mergeMessagePages, newOpId, parseJSONSafe, setUnauthorizedListener, withToken } from './api';
+import {
+  api,
+  mergeMessagePages,
+  newOpId,
+  parseJSONSafe,
+  setAllowedTokenOrigins,
+  setUnauthorizedListener,
+  withToken,
+} from './api';
 import { swrCache } from './cache';
 import { clearAllDrafts } from './drafts';
 import { initSoundUnlock, loadSoundSettings, playNotificationSound } from './sound';
@@ -489,6 +497,12 @@ export default function App() {
       setAuthStatus(me);
       setPreviewPort(me.previewPort || '');
       setPreviewOrigin(me.previewOrigin || '');
+      const trustedOrigins: string[] = [];
+      if (me.previewOrigin) trustedOrigins.push(me.previewOrigin);
+      if (me.previewPort) {
+        trustedOrigins.push(`${window.location.protocol}//${window.location.hostname}:${me.previewPort}`);
+      }
+      setAllowedTokenOrigins(trustedOrigins);
       if (!me.authenticated) {
         swrCache.clearAll();
         clearAllDrafts();
@@ -1666,14 +1680,14 @@ export default function App() {
     async (artifactId: string) => {
       const cached = swrCache.getArtifact(artifactId);
       if (cached) {
-        setViewer({ kind: 'artifact', artifact: cached.artifact, content: cached.content });
+        setViewer({ kind: 'artifact', artifact: cached.artifact, content: cached.content, mime: cached.mime });
       }
       try {
         const res = await api.getArtifact(artifactId);
         swrCache.setArtifact(artifactId, res);
         setViewer((cur) => {
           if (cached && (!cur || cur.kind !== 'artifact' || cur.artifact.id !== artifactId)) return cur;
-          return { kind: 'artifact', artifact: res.artifact, content: res.content };
+          return { kind: 'artifact', artifact: res.artifact, content: res.content, mime: res.mime };
         });
       } catch (err) {
         if (!cached) {

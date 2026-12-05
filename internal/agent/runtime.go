@@ -886,6 +886,164 @@ func (r *Runtime) PublishArtifact(ctx context.Context, threadID, kind, name, con
 	return formatArtifactReply(art, ver, int64(len(content))), nil
 }
 
+// IsValidModelName validates that a model identifier is empty or uses only safe characters,
+// preventing shell/batch metacharacter injection when passed to CLI flags on Windows/Unix.
+func IsValidModelName(model string) bool {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return true
+	}
+	if len(m) > 120 {
+		return false
+	}
+	for i := 0; i < len(m); i++ {
+		c := m[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i > 0 {
+			ok = ok || c == '.' || c == '_' || c == ':' || c == '/' || c == '-'
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isWithinCanonicalDir(realRoot, realTarget string) (string, bool) {
+	if realRoot == "" || realTarget == "" {
+		return "", false
+	}
+	if os.PathSeparator == '\\' {
+		lowRoot := strings.ToLower(realRoot)
+		lowTarget := strings.ToLower(realTarget)
+		prefix := lowRoot
+		if !strings.HasSuffix(prefix, `\`) {
+			prefix += `\`
+		}
+		if !strings.HasPrefix(lowTarget, prefix) {
+			return "", false
+		}
+		rel := filepath.ToSlash(filepath.Clean(realTarget[len(prefix):]))
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", false
+		}
+		return rel, true
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil {
+		return "", false
+	}
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", false
+	}
+	return clean, true
+}
+
+func (r *Runtime) validateArtifactSourcePath(t domain.Thread, project domain.Project, absSrc string) (string, error) {
+	realSrc, err := filepath.EvalSymlinks(absSrc)
+	if err != nil {
+		return "", fmt.Errorf("找不到要上传的文件 %s：%w", absSrc, err)
+	}
+	realSrc, err = filepath.Abs(realSrc)
+	if err != nil {
+		return "", fmt.Errorf("无效的文件路径：%w", err)
+	}
+	cfg := r.Config()
+
+	// Always allow project-scoped uploads directory explicitly (it lives under .local/uploads/<projectID>).
+	if strings.TrimSpace(cfg.Server.UploadDir) != "" {
+		projUploadDir := filepath.Join(cfg.Server.UploadDir, t.ProjectID)
+		if realUpload, err := filepath.EvalSymlinks(projUploadDir); err == nil {
+			if realUpload, err = filepath.Abs(realUpload); err == nil {
+				if _, ok := isWithinCanonicalDir(realUpload, realSrc); ok {
+					return realSrc, nil
+				}
+			}
+		}
+	}
+
+	// Never allow reading AGU's own runtime data directories/files (DB, settings, token, other projects' uploads/artifacts).
+	realProjRoot, _ := filepath.EvalSymlinks(project.Root)
+	if realProjRoot != "" {
+		realProjRoot, _ = filepath.Abs(realProjRoot)
+	}
+	denyDirs := []string{}
+	if strings.TrimSpace(cfg.Path) != "" {
+		cfgDir := filepath.Dir(cfg.Path)
+		if realCfgDir, err := filepath.EvalSymlinks(cfgDir); err == nil {
+			if realCfgDir, err = filepath.Abs(realCfgDir); err == nil {
+				// Only deny cfgDir wholesale if it isn't an ancestor of project.Root (e.g. .local/ is safe to deny).
+				if _, projInCfg := isWithinCanonicalDir(realCfgDir, realProjRoot); !projInCfg && !strings.EqualFold(realCfgDir, realProjRoot) {
+					denyDirs = append(denyDirs, realCfgDir)
+				}
+			}
+		}
+		if realCfgFile, err := filepath.EvalSymlinks(cfg.Path); err == nil && strings.EqualFold(realCfgFile, realSrc) {
+			return "", fmt.Errorf("安全限制：禁止上传 AGU 配置文件")
+		}
+	}
+	if strings.TrimSpace(cfg.Server.ArtifactDir) != "" {
+		denyDirs = append(denyDirs, cfg.Server.ArtifactDir)
+	}
+	if strings.TrimSpace(cfg.Server.UploadDir) != "" {
+		denyDirs = append(denyDirs, cfg.Server.UploadDir)
+	}
+	if strings.TrimSpace(cfg.Server.CacheDir) != "" {
+		denyDirs = append(denyDirs, cfg.Server.CacheDir)
+	}
+	for _, d := range denyDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		if realD, err := filepath.EvalSymlinks(d); err == nil {
+			if realD, err = filepath.Abs(realD); err == nil {
+				if _, inside := isWithinCanonicalDir(realD, realSrc); inside {
+					return "", fmt.Errorf("安全限制：禁止上传 AGU 内部数据目录文件")
+				}
+			}
+		}
+	}
+
+	allowedRoots := []string{}
+	if strings.TrimSpace(project.Root) != "" {
+		allowedRoots = append(allowedRoots, project.Root)
+	}
+	if strings.TrimSpace(t.WorkspaceRef) != "" {
+		allowedRoots = append(allowedRoots, t.WorkspaceRef)
+	}
+	if sid := strings.TrimSpace(t.CLISessionID); sid != "" && !strings.ContainsAny(sid, `/\..`) {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			allowedRoots = append(allowedRoots,
+				filepath.Join(home, ".gemini", "antigravity-cli", "brain", sid),
+				filepath.Join(home, ".gemini", "antigravity", "brain", sid),
+			)
+		}
+	}
+
+	for _, root := range allowedRoots {
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		realRoot, err = filepath.Abs(realRoot)
+		if err != nil {
+			continue
+		}
+		if rel, ok := isWithinCanonicalDir(realRoot, realSrc); ok {
+			if hasHiddenSensitiveSegment(rel) {
+				return "", fmt.Errorf("安全限制：禁止上传 .git 或 .local 目录下的文件")
+			}
+			lowRel := strings.ToLower(rel)
+			if strings.HasPrefix(lowRel, ".system_generated/") || strings.HasPrefix(lowRel, ".user_uploaded/") || strings.HasSuffix(lowRel, ".metadata.json") {
+				return "", fmt.Errorf("安全限制：禁止上传内部日志或元数据文件")
+			}
+			return realSrc, nil
+		}
+	}
+	return "", fmt.Errorf("安全限制：只能上传当前项目目录、工作树或本会话产物目录内的文件")
+}
+
 // PublishArtifactFile uploads a single local file (HTML, image, audio, video, markdown, APK, ZIP, etc.)
 // into AGU's artifact store so remote/mobile clients can preview or download it directly over HTTP(S).
 func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, name, kind string) (string, error) {
@@ -907,23 +1065,34 @@ func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, na
 		p = p[len("file://"):]
 	}
 	p = filepath.Clean(filepath.FromSlash(p))
-	if !filepath.IsAbs(p) && strings.TrimSpace(project.Root) != "" {
-		p = filepath.Join(project.Root, p)
+	baseDir := strings.TrimSpace(project.Root)
+	if t.ExecMode == "worktree" && strings.TrimSpace(t.WorkspaceRef) != "" {
+		baseDir = strings.TrimSpace(t.WorkspaceRef)
+	}
+	if !filepath.IsAbs(p) && baseDir != "" {
+		p = filepath.Join(baseDir, p)
 	}
 	absSrc, err := filepath.Abs(p)
 	if err != nil {
 		return "", fmt.Errorf("无效的文件路径：%w", err)
 	}
-	info, err := os.Stat(absSrc)
+	realSrc, err := r.validateArtifactSourcePath(t, project, absSrc)
 	if err != nil {
-		return "", fmt.Errorf("找不到要上传的文件 %s：%w", absSrc, err)
+		return "", err
+	}
+	info, err := os.Stat(realSrc)
+	if err != nil {
+		return "", fmt.Errorf("找不到要上传的文件 %s：%w", realSrc, err)
 	}
 	if info.IsDir() {
-		return "", fmt.Errorf("agu_publish_artifact 仅支持上传单个文件，不能传目录：%s", absSrc)
+		return "", fmt.Errorf("agu_publish_artifact 仅支持上传单个文件，不能传目录：%s", realSrc)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("agu_publish_artifact 仅支持上传普通文件：%s", realSrc)
 	}
 	const maxArtifactBytes = 256 << 20 // 256 MB
 	if info.Size() <= 0 {
-		return "", fmt.Errorf("文件为空，无法上传：%s", absSrc)
+		return "", fmt.Errorf("文件为空，无法上传：%s", realSrc)
 	}
 	if info.Size() > maxArtifactBytes {
 		return "", fmt.Errorf("文件过大（%s），单文件上传上限为 256 MB", formatByteSize(info.Size()))
@@ -931,9 +1100,9 @@ func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, na
 
 	displayName := strings.TrimSpace(name)
 	if displayName == "" {
-		displayName = filepath.Base(absSrc)
+		displayName = filepath.Base(realSrc)
 	}
-	ext := strings.ToLower(filepath.Ext(absSrc))
+	ext := strings.ToLower(filepath.Ext(realSrc))
 	if ext == "" {
 		ext = strings.ToLower(filepath.Ext(displayName))
 	}
@@ -958,7 +1127,7 @@ func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, na
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return "", err
 	}
-	srcFile, err := os.Open(absSrc)
+	srcFile, err := os.Open(realSrc)
 	if err != nil {
 		return "", err
 	}
@@ -977,12 +1146,18 @@ func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, na
 	}()
 
 	hasher := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), srcFile)
+	written, err := io.Copy(io.MultiWriter(tmpFile, hasher), io.LimitReader(srcFile, maxArtifactBytes+1))
 	if closeErr := tmpFile.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return "", fmt.Errorf("复制上传文件失败：%w", err)
+	}
+	if written <= 0 {
+		return "", fmt.Errorf("文件为空，无法上传：%s", realSrc)
+	}
+	if written > maxArtifactBytes {
+		return "", fmt.Errorf("文件过大，单文件上传上限为 256 MB")
 	}
 
 	rel := filepath.Join(t.ProjectID, hex.EncodeToString(hasher.Sum(nil))+ext)
@@ -993,9 +1168,15 @@ func (r *Runtime) PublishArtifactFile(ctx context.Context, threadID, rawPath, na
 		cleanupTmp = false
 	} else {
 		if err := os.Rename(tmpPath, finalAbs); err != nil {
-			return "", fmt.Errorf("保存上传文件失败：%w", err)
+			if st, serr := os.Stat(finalAbs); serr == nil && st.Size() == written {
+				_ = os.Remove(tmpPath)
+				cleanupTmp = false
+			} else {
+				return "", fmt.Errorf("保存上传文件失败：%w", err)
+			}
+		} else {
+			cleanupTmp = false
 		}
-		cleanupTmp = false
 	}
 
 	art, ver, err := r.store.PublishArtifact(ctx, t.ProjectID, threadID, resolvedKind, displayName, filepath.ToSlash(rel))

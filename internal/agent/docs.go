@@ -149,28 +149,61 @@ func ProjectDocs(root string) []DocInfo {
 	return out
 }
 
-// ReadDoc reads a markdown document, refusing paths outside the project.
+// ReadDoc reads a markdown document, refusing paths outside the project, symlinks escaping root,
+// hidden .git/.local segments, and non-markdown files.
 func ReadDoc(root, rel string) (string, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return "", err
 	}
-	abs := filepath.Join(absRoot, filepath.FromSlash(rel))
-	abs, err = filepath.Abs(abs)
+	realRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
 		return "", err
 	}
-	if abs != absRoot && !strings.HasPrefix(abs, absRoot+string(filepath.Separator)) {
+	cleanSlash := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+strings.ReplaceAll(rel, "\\", "/"))), "/")
+	if cleanSlash == "" || cleanSlash == "." || hasHiddenSensitiveSegment(cleanSlash) {
+		return "", fmt.Errorf("该路径不允许打开")
+	}
+	ext := strings.ToLower(filepath.Ext(cleanSlash))
+	if ext != ".md" && ext != ".markdown" {
+		return "", fmt.Errorf("仅支持读取 Markdown 文档")
+	}
+	abs := filepath.Join(absRoot, filepath.FromSlash(cleanSlash))
+	realAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	relReal, err := filepath.Rel(realRoot, realAbs)
+	if err != nil || relReal == "." || relReal == ".." || strings.HasPrefix(filepath.ToSlash(relReal), "../") {
 		return "", fmt.Errorf("路径超出项目目录")
 	}
-	data, err := os.ReadFile(abs)
+	info, err := os.Stat(realAbs)
 	if err != nil {
 		return "", err
 	}
-	if len(data) > 200<<10 {
-		data = data[:200<<10]
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("仅支持读取普通文档文件")
+	}
+	f, err := os.Open(realAbs)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 200<<10))
+	if err != nil {
+		return "", err
 	}
 	return string(data), nil
+}
+
+func hasHiddenSensitiveSegment(slashPath string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(slashPath), "/") {
+		low := strings.ToLower(strings.TrimSpace(seg))
+		if low == ".git" || low == ".local" {
+			return true
+		}
+	}
+	return false
 }
 
 // projectDocsIndex lists markdown documents for the coordinator context.
