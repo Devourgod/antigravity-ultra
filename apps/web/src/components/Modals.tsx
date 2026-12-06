@@ -1710,8 +1710,16 @@ export function ViewerModal({
     state.artifact.kind === 'file' &&
     !isPdfArtifact &&
     !state.content;
+  const artifactVersionQuery =
+    state.kind === 'artifact' ? `?v=${state.artifact.currentVersion}` : '';
+  const artifactPreviewUrl =
+    state.kind === 'artifact'
+      ? withToken(`/api/artifacts/${state.artifact.id}/preview${artifactVersionQuery}`)
+      : undefined;
   const artifactRawUrl =
-    state.kind === 'artifact' ? withToken(`/api/artifacts/${state.artifact.id}/raw`) : undefined;
+    state.kind === 'artifact'
+      ? withToken(`/api/artifacts/${state.artifact.id}/raw${artifactVersionQuery}`)
+      : undefined;
   const isHtmlFile =
     state.kind === 'file' && Boolean(state.previewUrl) && /\.(html|htm)$/i.test(state.path);
   const supportsHtmlToggle =
@@ -1729,7 +1737,7 @@ export function ViewerModal({
     state.kind === 'url'
       ? withToken(state.url)
       : isHtmlArtifact
-        ? withToken(`/api/artifacts/${state.artifact.id}/preview`)
+        ? artifactPreviewUrl
         : (isImageArtifact && !isSvgArtifact) || isAudioArtifact || isVideoArtifact || isPdfArtifact
           ? artifactRawUrl
           : isHtmlFile && state.kind === 'file' && state.previewUrl
@@ -1780,7 +1788,7 @@ export function ViewerModal({
 
     if (state.kind === 'artifact') {
       triggerUrl(
-        withToken(`/api/artifacts/${state.artifact.id}/raw?download=1`),
+        withToken(`/api/artifacts/${state.artifact.id}/raw?download=1&v=${state.artifact.currentVersion}`),
         baseFileName(state.artifact.name, 'artifact'),
       );
       return;
@@ -2011,10 +2019,11 @@ export function ViewerModal({
                   }
                   className="w-full h-full border-0 bg-white"
                 />
-              ) : isHtmlArtifact && htmlMode === 'preview' ? (
+              ) : isHtmlArtifact && htmlMode === 'preview' && artifactPreviewUrl ? (
                 <iframe
+                  key={`artifact-html-${state.artifact.id}-v${state.artifact.currentVersion}`}
                   title={state.artifact.name}
-                  src={withToken(`/api/artifacts/${state.artifact.id}/preview`)}
+                  src={artifactPreviewUrl}
                   allowFullScreen
                   sandbox="allow-scripts allow-forms allow-popups"
                   className="w-full h-full border-0 bg-white"
@@ -2062,6 +2071,7 @@ export function ViewerModal({
                 </div>
               ) : isPdfArtifact && artifactRawUrl ? (
                 <iframe
+                  key={`artifact-pdf-${state.artifact.id}-v${state.artifact.currentVersion}`}
                   title={state.artifact.name}
                   src={artifactRawUrl}
                   sandbox="allow-same-origin"
