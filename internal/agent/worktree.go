@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"agu/internal/domain"
 	"agu/internal/storage"
@@ -24,6 +25,20 @@ func (r *Runtime) decideExecMode(_ context.Context, _ domain.Thread, _ domain.Pr
 func isGitRepo(root string) bool {
 	out, err := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree").Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+func gitOriginURL(root string) string {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", "-C", root, "remote", "get-url", "origin").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func gitDirty(root string) (bool, error) {

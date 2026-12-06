@@ -186,12 +186,62 @@ export function getModelsForTarget(
   return [];
 }
 
-export function isProjectRootMapped(project: Project | null | undefined, nodeId?: string): boolean {
+function sanitizeDirSegment(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') return '';
+  return cleaned;
+}
+
+export function getProjectFolderName(project: Project | null | undefined): string {
+  if (!project) return '';
+  const rawRoot = (project.root || '').trim().replace(/[/\\]+$/, '');
+  if (rawRoot && !(rawRoot.length === 2 && rawRoot[1] === ':')) {
+    const parts = rawRoot.split(/[/\\]/);
+    const base = sanitizeDirSegment(parts[parts.length - 1] || '');
+    if (base) return base;
+  }
+  const byName = sanitizeDirSegment(project.name || '');
+  if (byName) return byName;
+  return sanitizeDirSegment(project.id || '');
+}
+
+export function deriveNodeProjectDir(
+  project: Project | null | undefined,
+  node: Pick<NodeInfo, 'workspaceRoot' | 'os'> | null | undefined,
+): string {
+  const base = (node?.workspaceRoot || '').trim();
+  if (!base || !project) return '';
+  const folder = getProjectFolderName(project);
+  if (!folder) return '';
+  const os = (node?.os || '').trim().toLowerCase();
+  const isWin = os === 'windows' || (!os && base.includes('\\'));
+  const trimmed = base.replace(/[/\\]+$/, '');
+  if (isWin) {
+    return trimmed ? `${trimmed}\\${folder}` : `\\${folder}`;
+  }
+  return trimmed ? `${trimmed}/${folder}` : `/${folder}`;
+}
+
+export function isProjectRootMapped(
+  project: Project | null | undefined,
+  nodeId?: string,
+  nodes?: NodeInfo[],
+): boolean {
   const id = (nodeId || '').trim() || 'local';
   if (id === 'local') return true;
   if (!project) return true;
   const val = project.nodeRoots?.[id];
-  return Boolean(val && val.trim());
+  if (val && val.trim()) return true;
+  if (nodes && nodes.length > 0) {
+    const n = nodes.find((item) => item.id === id);
+    if (n?.workspaceRoot && n.workspaceRoot.trim()) return true;
+  }
+  return false;
 }
 
 export function getOrderedEnginesForNode(node: NodeInfo): EngineStatus[] {

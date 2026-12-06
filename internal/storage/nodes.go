@@ -11,7 +11,7 @@ import (
 	"agu/internal/domain"
 )
 
-const nodeCols = `id, name, os, arch, hostname, engines_json, default_engine, last_seen_at, created_at`
+const nodeCols = `id, name, os, arch, hostname, engines_json, default_engine, workspace_root, last_seen_at, created_at`
 
 func normalizeStoredEngine(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -40,7 +40,7 @@ func scanNode(sc interface{ Scan(...any) error }) (domain.Node, error) {
 	var n domain.Node
 	var lastSeen sql.NullString
 	var created string
-	if err := sc.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Hostname, &n.EnginesJSON, &n.DefaultEngine, &lastSeen, &created); err != nil {
+	if err := sc.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Hostname, &n.EnginesJSON, &n.DefaultEngine, &n.WorkspaceRoot, &lastSeen, &created); err != nil {
 		return n, err
 	}
 	if n.EnginesJSON == "" {
@@ -58,12 +58,16 @@ func scanNode(sc interface{ Scan(...any) error }) (domain.Node, error) {
 
 // CreateNode registers a new remote worker node, stores only the SHA-256 hash of its
 // generated `agu_node_<32 hex>` token, and returns the one-time raw token.
-func (s *Store) CreateNode(ctx context.Context, name, defaultEngine string) (domain.Node, string, error) {
+func (s *Store) CreateNode(ctx context.Context, name, defaultEngine string, workspaceRoot ...string) (domain.Node, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return domain.Node{}, "", fmt.Errorf("节点名称不能为空")
 	}
 	defaultEngine = normalizeStoredEngine(defaultEngine)
+	wsRoot := ""
+	if len(workspaceRoot) > 0 {
+		wsRoot = strings.TrimSpace(workspaceRoot[0])
+	}
 	rawToken, err := generateNodeToken()
 	if err != nil {
 		return domain.Node{}, "", err
@@ -74,12 +78,13 @@ func (s *Store) CreateNode(ctx context.Context, name, defaultEngine string) (dom
 		Name:          name,
 		EnginesJSON:   "[]",
 		DefaultEngine: defaultEngine,
+		WorkspaceRoot: wsRoot,
 		CreatedAt:     ParseTime(tsStr),
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO nodes(id, name, token_hash, os, arch, hostname, engines_json, default_engine, created_at)
-		 VALUES(?, ?, ?, '', '', '', '[]', ?, ?)`,
-		n.ID, n.Name, HashToken(rawToken), n.DefaultEngine, tsStr)
+		`INSERT INTO nodes(id, name, token_hash, os, arch, hostname, engines_json, default_engine, workspace_root, created_at)
+		 VALUES(?, ?, ?, '', '', '', '[]', ?, ?, ?)`,
+		n.ID, n.Name, HashToken(rawToken), n.DefaultEngine, n.WorkspaceRoot, tsStr)
 	if err != nil {
 		return domain.Node{}, "", err
 	}
@@ -125,7 +130,7 @@ func (s *Store) ResolveNodeByToken(ctx context.Context, rawToken string) (domain
 	return n, err
 }
 
-func (s *Store) UpdateNodeMeta(ctx context.Context, id, name, defaultEngine string) (domain.Node, error) {
+func (s *Store) UpdateNodeMeta(ctx context.Context, id, name, defaultEngine string, workspaceRoot ...string) (domain.Node, error) {
 	id = strings.TrimSpace(id)
 	cur, err := s.GetNode(ctx, id)
 	if err != nil {
@@ -136,15 +141,19 @@ func (s *Store) UpdateNodeMeta(ctx context.Context, id, name, defaultEngine stri
 		nextName = cur.Name
 	}
 	nextEngine := normalizeStoredEngine(defaultEngine)
+	nextWS := cur.WorkspaceRoot
+	if len(workspaceRoot) > 0 {
+		nextWS = strings.TrimSpace(workspaceRoot[0])
+	}
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE nodes SET name = ?, default_engine = ? WHERE id = ?`,
-		nextName, nextEngine, id); err != nil {
+		`UPDATE nodes SET name = ?, default_engine = ?, workspace_root = ? WHERE id = ?`,
+		nextName, nextEngine, nextWS, id); err != nil {
 		return domain.Node{}, err
 	}
 	return s.GetNode(ctx, id)
 }
 
-func (s *Store) UpdateNodeRuntime(ctx context.Context, id, osName, arch, hostname, enginesJSON, defaultEngine string) error {
+func (s *Store) UpdateNodeRuntime(ctx context.Context, id, osName, arch, hostname, enginesJSON, defaultEngine string, workspaceRoot ...string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return ErrNotFound
@@ -153,10 +162,15 @@ func (s *Store) UpdateNodeRuntime(ctx context.Context, id, osName, arch, hostnam
 		enginesJSON = "[]"
 	}
 	defaultEngine = normalizeStoredEngine(defaultEngine)
+	wsRoot := ""
+	if len(workspaceRoot) > 0 {
+		wsRoot = strings.TrimSpace(workspaceRoot[0])
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE nodes
 		 SET os = ?, arch = ?, hostname = ?, engines_json = ?,
 		     default_engine = CASE WHEN default_engine = '' THEN ? ELSE default_engine END,
+		     workspace_root = CASE WHEN workspace_root = '' AND ? <> '' THEN ? ELSE workspace_root END,
 		     last_seen_at = ?
 		 WHERE id = ?`,
 		strings.TrimSpace(osName),
@@ -164,6 +178,8 @@ func (s *Store) UpdateNodeRuntime(ctx context.Context, id, osName, arch, hostnam
 		strings.TrimSpace(hostname),
 		enginesJSON,
 		defaultEngine,
+		wsRoot,
+		wsRoot,
 		now(),
 		id,
 	)

@@ -1341,6 +1341,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	in, err := decode[struct {
 		Name          string `json:"name"`
 		DefaultEngine string `json:"defaultEngine"`
+		WorkspaceRoot string `json:"workspaceRoot"`
 	}](r)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -1362,7 +1363,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	node, rawToken, err := s.store.CreateNode(r.Context(), name, defEngine)
+	node, rawToken, err := s.store.CreateNode(r.Context(), name, defEngine, in.WorkspaceRoot)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
@@ -1375,7 +1376,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		created := node.CreatedAt
 		info = domain.NodeInfo{
 			ID: node.ID, Name: node.Name, Engines: []domain.EngineStatus{},
-			DefaultEngine: node.DefaultEngine, CreatedAt: &created,
+			DefaultEngine: node.DefaultEngine, WorkspaceRoot: node.WorkspaceRoot, CreatedAt: &created,
 		}
 	}
 	writeJSON(w, 201, map[string]any{
@@ -1392,6 +1393,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	in, err := decode[struct {
 		Name          *string `json:"name"`
 		DefaultEngine *string `json:"defaultEngine"`
+		WorkspaceRoot *string `json:"workspaceRoot"`
 	}](r)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -1458,7 +1460,11 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		}
 		nextEngine = v
 	}
-	updated, err := s.store.UpdateNodeMeta(r.Context(), id, nextName, nextEngine)
+	nextWS := cur.WorkspaceRoot
+	if in.WorkspaceRoot != nil {
+		nextWS = strings.TrimSpace(*in.WorkspaceRoot)
+	}
+	updated, err := s.store.UpdateNodeMeta(r.Context(), id, nextName, nextEngine, nextWS)
 	if err != nil {
 		writeErr(w, err)
 		return

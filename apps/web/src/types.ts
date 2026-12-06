@@ -388,6 +388,7 @@ export interface NodeInfo {
   hostname?: string;
   engines: EngineStatus[];
   defaultEngine: string;
+  workspaceRoot?: string;
   runningTurns: number;
   lastSeenAt?: string;
   createdAt?: string;

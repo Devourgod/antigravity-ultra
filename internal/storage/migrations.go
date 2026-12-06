@@ -346,4 +346,11 @@ var migrations = []Migration{
 			`ALTER TABLE threads ADD COLUMN engine TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		Version: 10,
+		Name:    "agu_v2_node_workspace_root",
+		SQL: []string{
+			`ALTER TABLE nodes ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }

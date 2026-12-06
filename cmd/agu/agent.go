@@ -57,6 +57,7 @@ func runAgent(args []string) error {
 	token := fs.String("token", "", "远程节点令牌（也可用环境变量 AGU_NODE_TOKEN）")
 	name := fs.String("name", "", "本机显示名称（默认取主机名）")
 	defaultEngine := fs.String("default-engine", "", "默认 CLI 引擎（agy | claude | gemini-cli）")
+	workspace := fs.String("workspace", "", "可选：默认工作区总目录（未单独映射的项目将自动在此下创建子目录，也可用环境变量 AGU_WORKSPACE）")
 	agyBin := fs.String("agy-bin", "", "可选：指定本地 agy 可执行文件路径")
 	claudeBin := fs.String("claude-bin", "", "可选：指定本地 claude 可执行文件路径")
 	geminiBin := fs.String("gemini-bin", "", "可选：指定本地 gemini 可执行文件路径")
@@ -82,12 +83,16 @@ func runAgent(args []string) error {
 
 	hostname, _ := os.Hostname()
 	nodeName := strings.TrimSpace(firstNonEmpty(*name, hostname))
+	wsRoot := strings.TrimSpace(firstNonEmpty(*workspace, os.Getenv("AGU_WORKSPACE")))
 
 	fmt.Printf("%s — 远程执行节点 (Agent)\n", version)
 	fmt.Printf("中心节点: %s\n", serverURL)
 	fmt.Printf("节点名称: %s (%s/%s)\n", nodeName, runtime.GOOS, runtime.GOARCH)
 	if strings.TrimSpace(*defaultEngine) != "" {
 		fmt.Printf("默认引擎: %s\n", strings.TrimSpace(*defaultEngine))
+	}
+	if wsRoot != "" {
+		fmt.Printf("默认工作区总目录: %s\n", wsRoot)
 	}
 	if len(roots) > 0 {
 		fmt.Printf("本地项目映射: %s\n", roots.String())
@@ -102,6 +107,7 @@ func runAgent(args []string) error {
 		Token:           nodeToken,
 		Name:            nodeName,
 		DefaultEngine:   strings.TrimSpace(*defaultEngine),
+		WorkspaceRoot:   wsRoot,
 		AgyBin:          strings.TrimSpace(*agyBin),
 		ClaudeBin:       strings.TrimSpace(*claudeBin),
 		GeminiBin:       strings.TrimSpace(*geminiBin),

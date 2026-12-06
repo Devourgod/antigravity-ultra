@@ -38,7 +38,7 @@ export function ThreadTargetBadge({
     return null;
   }
   const target = getEffectiveThreadTarget(thread, nodes, systemStatus);
-  const unmapped = target.isRemote && !isProjectRootMapped(project, target.nodeId);
+  const unmapped = target.isRemote && !isProjectRootMapped(project, target.nodeId, nodes);
   const offline = target.isRemote && !target.online;
 
   return (
@@ -116,7 +116,7 @@ export function NodeTargetPicker({
     () => getEffectiveThreadTarget({ nodeId, engine }, allNodes, systemStatus),
     [nodeId, engine, allNodes, systemStatus],
   );
-  const unmapped = target.isRemote && !isProjectRootMapped(project, target.nodeId);
+  const unmapped = target.isRemote && !isProjectRootMapped(project, target.nodeId, allNodes);
   const offline = target.isRemote && !target.online;
 
   useEffect(() => {
@@ -249,7 +249,7 @@ export function NodeTargetPicker({
             {allNodes.map((n) => {
               const nOnline = n.isLocal || n.online;
               const nName = getNodeDisplayName(n, n.id);
-              const nUnmapped = !n.isLocal && !isProjectRootMapped(project, n.id);
+              const nUnmapped = !n.isLocal && !isProjectRootMapped(project, n.id, allNodes);
               const engines = getOrderedEnginesForNode(n);
               const hasDetectedList = Array.isArray(n.engines) && n.engines.length > 0;
               return (

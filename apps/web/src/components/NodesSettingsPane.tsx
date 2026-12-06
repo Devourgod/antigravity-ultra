@@ -21,6 +21,7 @@ import {
 import type { NodeInfo, Project } from '../types';
 import { api } from '../api';
 import {
+  deriveNodeProjectDir,
   engineDisplayName,
   engineShortLabel,
   getNodeDisplayName,
@@ -91,6 +92,7 @@ export function NodesSettingsPane({
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
   const [newDefaultEngine, setNewDefaultEngine] = useState('');
+  const [newWorkspaceRoot, setNewWorkspaceRoot] = useState('');
   const [creating, setCreating] = useState(false);
 
   const [tokenReveal, setTokenReveal] = useState<TokenRevealState | null>(null);
@@ -99,6 +101,7 @@ export function NodesSettingsPane({
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [wsDrafts, setWsDrafts] = useState<Record<string, string>>({});
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -136,7 +139,9 @@ export function NodesSettingsPane({
     if (!tokenReveal) return '';
     const safeName = escapeShellDoubleQuotes(tokenReveal.node.name || 'RemoteNode');
     const bin = cmdOsTab === 'windows' ? '.\\agu.exe' : './agu';
-    return `${bin} agent --server ${origin} --token ${tokenReveal.token} --name "${safeName}"`;
+    const ws = (tokenReveal.node.workspaceRoot || '').trim();
+    const wsFlag = ws ? ` --workspace "${escapeShellDoubleQuotes(ws)}"` : '';
+    return `${bin} agent --server ${origin} --token ${tokenReveal.token} --name "${safeName}"${wsFlag}`;
   }, [tokenReveal, cmdOsTab, origin]);
 
   const handleCopy = async (text: string, key: 'cmd' | 'token') => {
@@ -155,13 +160,16 @@ export function NodesSettingsPane({
     setErr('');
     setMsg('');
     try {
+      const cleanWS = newWorkspaceRoot.trim();
       const res = await api.createNode({
         name: cleanName,
         ...(newDefaultEngine ? { defaultEngine: newDefaultEngine } : {}),
+        ...(cleanWS ? { workspaceRoot: cleanWS } : {}),
       });
       setTokenReveal({ node: res.node, token: res.token, isRotated: false });
       setNewName('');
       setNewDefaultEngine('');
+      setNewWorkspaceRoot('');
       setShowAddForm(false);
       await fetchNodes(true);
       setMsg(`已创建远程节点「${res.node.name}」，请复制下方启动命令到目标电脑运行。`);
@@ -213,6 +221,36 @@ export function NodesSettingsPane({
       setMsg(`节点已重命名为「${updated.name}」。`);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '重命名节点失败');
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleSaveWorkspaceRoot = async (node: NodeInfo) => {
+    const nextVal = (wsDrafts[node.id] ?? node.workspaceRoot ?? '').trim();
+    if (nextVal === (node.workspaceRoot || '').trim()) return;
+    setBusyNodeId(node.id);
+    setErr('');
+    setMsg('');
+    try {
+      const updated = await api.updateNode(node.id, { workspaceRoot: nextVal });
+      setNodes((prev) => {
+        const next = sortNodes(prev.map((n) => (n.id === updated.id ? updated : n)));
+        onNodesChanged?.(next);
+        return next;
+      });
+      setWsDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[node.id];
+        return copy;
+      });
+      setMsg(
+        nextVal
+          ? `已保存「${updated.name}」默认总目录：${nextVal}（未单独映射的项目将自动在此下创建子目录）。`
+          : `已清除「${updated.name}」的默认工作区总目录。`,
+      );
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : '保存默认总目录失败');
     } finally {
       setBusyNodeId(null);
     }
@@ -348,6 +386,17 @@ export function NodesSettingsPane({
               </select>
             </div>
           </div>
+          <div>
+            <label className="block text-[11.5px] text-[#98a2b3] mb-1">
+              默认工作区总目录（可选，推荐）
+            </label>
+            <input
+              value={newWorkspaceRoot}
+              onChange={(e) => setNewWorkspaceRoot(e.target.value)}
+              placeholder="例如：D:\AGU-Work 或 /home/dev/work（未单独映射的项目调用时自动在此下创建项目子目录）"
+              className="w-full px-3 py-2 rounded-[8px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/55 outline-none text-[12.5px] font-mono text-[#e6eaf0] placeholder:text-[#64748b]"
+            />
+          </div>
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span className="text-[11px] text-[#8b95a6]">
               创建后将生成一次性连接 Token 和可直接复制运行的 agent 启动命令。
@@ -466,7 +515,9 @@ export function NodesSettingsPane({
           </pre>
 
           <div className="flex items-center justify-between gap-2 text-[11px] text-[#8b95a6]">
-            <span>提示：连接上线后，记得在对应项目的「项目通用 → 多机目录映射」里填写该电脑上的项目路径。</span>
+            <span>
+              提示：连接上线后，配置了「默认总目录」的节点可直接派活并自动建项目子目录；也可在项目「多机目录映射」里单独指定已有仓库路径。
+            </span>
             <button
               type="button"
               onClick={() => setTokenReveal(null)}
@@ -685,6 +736,47 @@ export function NodesSettingsPane({
                     </select>
                   </div>
                 </div>
+
+                {/* Default Workspace Root for remote nodes */}
+                {!node.isLocal && (() => {
+                  const wsVal = wsDrafts[node.id] ?? (node.workspaceRoot || '');
+                  const wsDirty = wsVal.trim() !== (node.workspaceRoot || '').trim();
+                  const wsPlaceholder =
+                    (node.os || '').toLowerCase() === 'windows'
+                      ? '设置默认总目录，例如 D:\\AGU-Work（未映射项目自动在此下建子目录）'
+                      : (node.os || '').toLowerCase() === 'linux' || (node.os || '').toLowerCase() === 'darwin'
+                        ? '设置默认总目录，例如 /home/dev/work（未映射项目自动在此下建子目录）'
+                        : '设置默认总目录，例如 D:\\AGU-Work 或 /home/dev/work';
+                  return (
+                    <div className="pt-2 border-t border-[#232a34]/60 flex items-center gap-2">
+                      <span className="text-[11px] text-[#8b95a6] shrink-0">默认总目录：</span>
+                      <input
+                        value={wsVal}
+                        disabled={isBusy}
+                        onChange={(e) =>
+                          setWsDrafts((prev) => ({ ...prev, [node.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && wsDirty) {
+                            e.preventDefault();
+                            void handleSaveWorkspaceRoot(node);
+                          }
+                        }}
+                        placeholder={wsPlaceholder}
+                        className="flex-1 min-w-0 h-[28px] px-2.5 rounded-[6px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/55 outline-none text-[11.5px] font-mono text-[#e6eaf0] placeholder:text-[#64748b] disabled:opacity-50"
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy || !wsDirty}
+                        onClick={() => void handleSaveWorkspaceRoot(node)}
+                        className="h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium bg-[#171c23] hover:bg-[#1e2630] border border-[#2f3a48] hover:border-[#7aa7f7]/50 text-[#e6eaf0] disabled:opacity-40 inline-flex items-center gap-1 shrink-0 cursor-pointer disabled:cursor-default"
+                      >
+                        <Save className="w-3 h-3 text-[#7aa7f7]" />
+                        <span>保存</span>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}
@@ -831,6 +923,7 @@ export function ProjectNodeRootsEditor({
           {remoteNodes.map((n) => {
             const val = draft[n.id] ?? '';
             const savedVal = savedRoots[n.id] ?? '';
+            const autoDir = deriveNodeProjectDir(project, n);
             const isDirty = val.trim() !== savedVal.trim();
             const isSaving = savingNodeId === n.id;
             const justSaved = savedToastId === n.id;
@@ -863,7 +956,9 @@ export function ProjectNodeRootsEditor({
                           ? 'text-[#e2b04a]'
                           : savedVal
                             ? 'text-[#8b95a6]'
-                            : 'text-[#e2b04a]/80'
+                            : autoDir
+                              ? 'text-[#7aa7f7]'
+                              : 'text-[#e2b04a]/80'
                     }`}
                   >
                     {justSaved
@@ -872,7 +967,9 @@ export function ProjectNodeRootsEditor({
                         ? '未保存'
                         : savedVal
                           ? '已映射'
-                          : '未配置'}
+                          : autoDir
+                            ? '总目录自动创建'
+                            : '未配置'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -887,7 +984,7 @@ export function ProjectNodeRootsEditor({
                           void handleSaveOne(n.id);
                         }
                       }}
-                      placeholder={placeholderForNode(n)}
+                      placeholder={autoDir ? `留空将自动使用并创建：${autoDir}` : placeholderForNode(n)}
                       className="w-full pl-8 pr-2.5 py-1.5 rounded-[7px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/55 outline-none text-[12px] font-mono text-[#e6eaf0] placeholder:text-[#64748b]"
                     />
                   </div>

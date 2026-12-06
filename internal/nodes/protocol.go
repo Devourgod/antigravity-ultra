@@ -68,6 +68,7 @@ type NodeHello struct {
 	Version       string                  `json:"version,omitempty"`
 	Engines       []executor.EngineStatus `json:"engines,omitempty"`
 	DefaultEngine string                  `json:"defaultEngine,omitempty"`
+	WorkspaceRoot string                  `json:"workspaceRoot,omitempty"`
 	ProjectRoots  map[string]string       `json:"projectRoots,omitempty"`
 }
 

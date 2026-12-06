@@ -846,11 +846,16 @@ func (r *Runtime) buildNodesSummary(ctx context.Context, project domain.Project)
 		}
 		fmt.Fprintf(&b, "- [%s] %s (%s, %s/%s) | 默认引擎:%s | 引擎:%s",
 			n.ID, n.Name, state, firstNonEmpty(n.OS, "?"), firstNonEmpty(n.Arch, "?"), n.DefaultEngine, engText)
+		if !n.IsLocal && strings.TrimSpace(n.WorkspaceRoot) != "" {
+			fmt.Fprintf(&b, " | 默认总目录:%s", strings.TrimSpace(n.WorkspaceRoot))
+		}
 		if project.ID != "" && project.ID != domain.StudioProjectID {
 			if n.IsLocal {
 				fmt.Fprintf(&b, " | 项目目录:%s", project.Root)
 			} else if rp := strings.TrimSpace(roots[n.ID]); rp != "" {
 				fmt.Fprintf(&b, " | 项目目录:%s", rp)
+			} else if strings.TrimSpace(n.WorkspaceRoot) != "" {
+				fmt.Fprintf(&b, " | 项目目录(自动创建):%s", DeriveNodeProjectDir(project, n.WorkspaceRoot, n.OS))
 			} else {
 				b.WriteString(" | 项目目录:未配置映射")
 			}

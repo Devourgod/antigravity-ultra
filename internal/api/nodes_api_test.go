@@ -479,3 +479,167 @@ func TestNodesAPILifecycleWebSocketGzipBypassAndRemoteDispatch(t *testing.T) {
 	agentCancel()
 	<-agentDone
 }
+
+func TestNodeWorkspaceRootAutoDerivesAndCreatesRemoteProjectDir(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, ".local")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Provider = "mock"
+	cfg.Path = filepath.Join(dataDir, "settings.json")
+	cfg.Server.ArtifactDir = filepath.Join(dataDir, "artifacts")
+	cfg.Server.UploadDir = filepath.Join(dataDir, "uploads")
+	cfg.Server.CacheDir = filepath.Join(dataDir, "cache")
+	cfg.Server.InternalToken = "internal-test-tok"
+
+	store, err := storage.Open(filepath.Join(dataDir, "agu.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	hub := bus.New()
+	rt := agent.New(store, cfg, providers.NewMock(), hub)
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	srv := New(store, rt, cfg, hub)
+	ctx := context.Background()
+
+	if got := agent.DeriveNodeProjectDir(domain.Project{ID: "prj_1", Name: "AGU", Root: `F:\AI\YMXC`}, `D:\AGU-Work\`, "windows"); got != `D:\AGU-Work\YMXC` {
+		t.Fatalf("unexpected Windows derived dir: %q", got)
+	}
+	if got := agent.DeriveNodeProjectDir(domain.Project{ID: "prj_1", Name: "AGU", Root: `F:\AI\YMXC`}, `/home/dev/work/`, "linux"); got != `/home/dev/work/YMXC` {
+		t.Fatalf("unexpected Linux derived dir: %q", got)
+	}
+	if got := agent.DeriveNodeProjectDir(domain.Project{ID: "prj_2", Name: "我的:项目/测试", Root: ``}, `D:\Work`, "windows"); got != `D:\Work\我的_项目_测试` {
+		t.Fatalf("unexpected sanitized name derived dir: %q", got)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wsBase := t.TempDir()
+	// 1. Create node with workspaceRoot via POST /api/nodes
+	bodyJSON, _ := json.Marshal(map[string]string{
+		"name":          "自动目录测试机",
+		"defaultEngine": "agy",
+		"workspaceRoot": wsBase,
+	})
+	resp, err := http.Post(ts.URL+"/api/nodes", "application/json", bytes.NewReader(bodyJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct {
+		Node  domain.NodeInfo `json:"node"`
+		Token string          `json:"token"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || created.Node.WorkspaceRoot != wsBase {
+		t.Fatalf("unexpected create response: code=%d ws=%q", resp.StatusCode, created.Node.WorkspaceRoot)
+	}
+
+	// 2. Connect remote agent (without explicit --root) and verify unmapped project auto-creates subdir!
+	hubProjectDir := filepath.Join(t.TempDir(), "DemoRepo")
+	if err := os.MkdirAll(hubProjectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, err := store.CreateProject(ctx, "示例项目", hubProjectDir, "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	agentCtx, agentCancel := context.WithCancel(ctx)
+	defer agentCancel()
+	var ranDir atomic.Value
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		_ = nodes.RunAgent(agentCtx, nodes.AgentConfig{
+			ServerURL:     ts.URL,
+			Token:         created.Token,
+			Name:          "自动目录测试机",
+			DefaultEngine: "agy",
+			Logger:        func(string, ...any) {},
+			DetectEngines: func(context.Context, string, string, string) []executor.EngineStatus {
+				return []executor.EngineStatus{{Engine: executor.EngineAgy, Available: true}}
+			},
+			Runner: func(ctx context.Context, req executor.TurnRequest, cb executor.Callbacks) (executor.TurnResult, error) {
+				ranDir.Store(req.WorkDir)
+				if st, err := os.Stat(req.WorkDir); err != nil || !st.IsDir() {
+					return executor.TurnResult{}, err
+				}
+				return executor.TurnResult{FinalText: "auto dir ok"}, nil
+			},
+		})
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rt.NodeHub().IsOnline(created.Node.ID) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !rt.NodeHub().IsOnline(created.Node.ID) {
+		t.Fatal("agent did not come online")
+	}
+
+	th, err := rt.CreateSessionWithOptions(ctx, agent.CreateSessionOptions{
+		ProjectID: p.ID,
+		Title:     "总目录自动建子目录测试",
+		Brief:     "测试自动建目录",
+		NodeID:    created.Node.ID,
+		Engine:    "agy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(8 * time.Second)
+	var finalTh domain.Thread
+	for time.Now().Before(deadline) {
+		finalTh, _ = store.GetThread(ctx, th.ID)
+		if finalTh.Status == domain.StatusCompleted || finalTh.Status == domain.StatusFailed {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if finalTh.Status != domain.StatusCompleted {
+		msgs, _ := store.ListMessages(ctx, th.ID, 10)
+		t.Fatalf("expected auto-dir thread completed, got %s msgs=%+v", finalTh.Status, msgs)
+	}
+	expectedDir := filepath.Join(wsBase, "DemoRepo")
+	if got, _ := ranDir.Load().(string); got != expectedDir {
+		t.Fatalf("expected auto-derived dir %q, got %q", expectedDir, got)
+	}
+	if st, err := os.Stat(expectedDir); err != nil || !st.IsDir() {
+		t.Fatalf("expected %q created on disk, err=%v", expectedDir, err)
+	}
+
+	// 3. PATCH /api/nodes/{id} can update and clear workspaceRoot
+	patchReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/nodes/"+created.Node.ID, strings.NewReader(`{"workspaceRoot":""}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated domain.NodeInfo
+	if err := json.NewDecoder(patchResp.Body).Decode(&updated); err != nil {
+		t.Fatal(err)
+	}
+	_ = patchResp.Body.Close()
+	if patchResp.StatusCode != http.StatusOK || updated.WorkspaceRoot != "" {
+		t.Fatalf("expected cleared workspaceRoot, code=%d ws=%q", patchResp.StatusCode, updated.WorkspaceRoot)
+	}
+
+	agentCancel()
+	<-agentDone
+}
