@@ -421,6 +421,12 @@ func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) 
 			if info.WorkspaceRoot == "" && strings.TrimSpace(live.WorkspaceRoot) != "" {
 				info.WorkspaceRoot = strings.TrimSpace(live.WorkspaceRoot)
 			}
+			if live.BinarySHA256 != "" {
+				info.BinarySHA256 = live.BinarySHA256
+				if meta := r.nodeHub.ResolveBinary(info.OS, info.Arch); meta.Available && meta.SHA256 != "" && !strings.EqualFold(meta.SHA256, live.BinarySHA256) {
+					info.UpdateAvailable = true
+				}
+			}
 		}
 	}
 	if !includeResolvedPaths {

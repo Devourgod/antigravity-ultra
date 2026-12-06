@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FolderGit2,
   KeyRound,
   Laptop,
@@ -251,6 +252,23 @@ export function NodesSettingsPane({
       );
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '保存默认总目录失败');
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleTriggerUpdate = async (node: NodeInfo) => {
+    setBusyNodeId(node.id);
+    setErr('');
+    setMsg('');
+    try {
+      await api.triggerNodeUpdate(node.id);
+      setMsg(
+        `已向「${node.name}」下发热更新指令：节点将在空闲时自动下载校验新版 agu 并重启重连。`,
+      );
+      window.setTimeout(() => void fetchNodes(true), 2500);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : '下发更新指令失败');
     } finally {
       setBusyNodeId(null);
     }
@@ -624,6 +642,26 @@ export function NodesSettingsPane({
                       {node.runningTurns > 0 && (
                         <span className="text-[10.5px] px-2 py-0.5 rounded-full bg-[#7aa7f7]/12 border border-[#7aa7f7]/35 text-[#7aa7f7] tabular-nums">
                           运行中 {node.runningTurns}
+                        </span>
+                      )}
+                      {!node.isLocal && isOnline && node.updateAvailable && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleTriggerUpdate(node)}
+                          title="主控端已有更新版本的 agu 二进制，点击立即触发远程热更新（下次重连也会自动更新）"
+                          className="text-[10.5px] px-2 py-0.5 rounded-full bg-[#e2b04a]/15 border border-[#e2b04a]/45 text-[#e2b04a] hover:bg-[#e2b04a]/25 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-2.5 h-2.5 shrink-0" />
+                          <span>有新版本 · 更新</span>
+                        </button>
+                      )}
+                      {!node.isLocal && isOnline && !node.updateAvailable && node.binarySha256 && (
+                        <span
+                          title={`远程 agu 与主控端版本一致 (sha256: ${node.binarySha256.slice(0, 12)})`}
+                          className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#171c23] border border-[#232a34] text-[#7c8799]"
+                        >
+                          已同步最新
                         </span>
                       )}
                     </div>

@@ -389,6 +389,8 @@ export interface NodeInfo {
   engines: EngineStatus[];
   defaultEngine: string;
   workspaceRoot?: string;
+  binarySha256?: string;
+  updateAvailable?: boolean;
   runningTurns: number;
   lastSeenAt?: string;
   createdAt?: string;

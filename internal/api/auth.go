@@ -266,8 +266,8 @@ func isNodeAllowedEndpoint(method, rawPath string) bool {
 	if strings.Contains(rawPath, "..") {
 		return false
 	}
-	// 1. Reverse WebSocket endpoint
-	if rawPath == "/api/nodes/ws" {
+	// 1. Reverse WebSocket endpoint & remote binary self-update endpoints
+	if rawPath == "/api/nodes/ws" || rawPath == "/api/nodes/binary/meta" || rawPath == "/api/nodes/binary/download" {
 		return method == http.MethodGet
 	}
 	// Explicitly block all other /api/nodes*, /api/admin*, /api/settings*, /api/auth*

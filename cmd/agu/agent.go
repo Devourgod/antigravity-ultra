@@ -58,6 +58,7 @@ func runAgent(args []string) error {
 	name := fs.String("name", "", "本机显示名称（默认取主机名）")
 	defaultEngine := fs.String("default-engine", "", "默认 CLI 引擎（agy | claude | gemini-cli）")
 	workspace := fs.String("workspace", "", "可选：默认工作区总目录（未单独映射的项目将自动在此下创建子目录，也可用环境变量 AGU_WORKSPACE）")
+	noAutoUpdate := fs.Bool("no-auto-update", false, "禁用自动热更新（默认开启：检测到主控有新版二进制时在空闲期自动下载替换并重启）")
 	agyBin := fs.String("agy-bin", "", "可选：指定本地 agy 可执行文件路径")
 	claudeBin := fs.String("claude-bin", "", "可选：指定本地 claude 可执行文件路径")
 	geminiBin := fs.String("gemini-bin", "", "可选：指定本地 gemini 可执行文件路径")
@@ -107,8 +108,9 @@ func runAgent(args []string) error {
 		Token:           nodeToken,
 		Name:            nodeName,
 		DefaultEngine:   strings.TrimSpace(*defaultEngine),
-		WorkspaceRoot:   wsRoot,
-		AgyBin:          strings.TrimSpace(*agyBin),
+		WorkspaceRoot:     wsRoot,
+		DisableAutoUpdate: *noAutoUpdate,
+		AgyBin:            strings.TrimSpace(*agyBin),
 		ClaudeBin:       strings.TrimSpace(*claudeBin),
 		GeminiBin:       strings.TrimSpace(*geminiBin),
 		ClaudeConfigDir: strings.TrimSpace(*claudeConfigDir),

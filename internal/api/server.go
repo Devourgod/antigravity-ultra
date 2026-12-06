@@ -28,6 +28,7 @@ import (
 	"agu/internal/config"
 	"agu/internal/domain"
 	"agu/internal/executor"
+	"agu/internal/nodes"
 	"agu/internal/storage"
 )
 
@@ -108,7 +109,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/nodes/{id}", s.handleUpdateNode)
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
 	mux.HandleFunc("POST /api/nodes/{id}/rotate-token", s.handleRotateNodeToken)
+	mux.HandleFunc("POST /api/nodes/{id}/update", s.handleTriggerNodeUpdate)
 	mux.HandleFunc("GET /api/nodes/ws", s.handleNodeWS)
+	mux.HandleFunc("GET /api/nodes/binary/meta", s.handleNodeBinaryMeta)
+	mux.HandleFunc("GET /api/nodes/binary/download", s.handleNodeBinaryDownload)
 
 	// Projects & Studio HQ
 	mux.HandleFunc("GET /api/studio", s.handleGetStudio)
@@ -1541,6 +1545,93 @@ func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.rt.NodeHub().ServeWS(w, r, p.NodeID, p.NodeName)
+}
+
+func (s *Server) resolveDistributableBinary(osName, arch string) nodes.BinaryMeta {
+	if s.rt != nil && s.rt.NodeHub() != nil {
+		return s.rt.NodeHub().ResolveBinary(osName, arch)
+	}
+	return nodes.ResolveHubBinary(osName, arch)
+}
+
+func (s *Server) handleNodeBinaryMeta(w http.ResponseWriter, r *http.Request) {
+	p := s.principal(r)
+	if p.AuthKind != "node" && !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "需要管理员或有效节点权限"})
+		return
+	}
+	osName := strings.TrimSpace(r.URL.Query().Get("os"))
+	arch := strings.TrimSpace(r.URL.Query().Get("arch"))
+	if !nodes.ValidBinaryPlatform(osName, arch) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的系统或架构参数"})
+		return
+	}
+	meta := s.resolveDistributableBinary(osName, arch)
+	writeJSON(w, http.StatusOK, meta)
+}
+
+func (s *Server) handleNodeBinaryDownload(w http.ResponseWriter, r *http.Request) {
+	p := s.principal(r)
+	if p.AuthKind != "node" && !p.IsAdmin {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "需要管理员或有效节点权限"})
+		return
+	}
+	osName := strings.TrimSpace(r.URL.Query().Get("os"))
+	arch := strings.TrimSpace(r.URL.Query().Get("arch"))
+	if !nodes.ValidBinaryPlatform(osName, arch) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "不支持的系统或架构参数"})
+		return
+	}
+	meta := s.resolveDistributableBinary(osName, arch)
+	if !meta.Available || strings.TrimSpace(meta.Path) == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "主控端暂未提供该平台的 agu 可执行文件"})
+		return
+	}
+	f, err := os.Open(meta.Path)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("X-AGU-Binary-SHA256", meta.SHA256)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+	http.ServeContent(w, r, filepath.Base(meta.Path), st.ModTime(), f)
+}
+
+func (s *Server) handleTriggerNodeUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || id == domain.LocalNodeID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "本机节点无需远程下发更新"})
+		return
+	}
+	if s.rt == nil || s.rt.NodeHub() == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "节点调度中心未就绪"})
+		return
+	}
+	meta, err := s.rt.NodeHub().RequestNodeUpdate(id)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, nodes.ErrNodeOffline) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"sha256": meta.SHA256,
+		"size":   meta.Size,
+	})
 }
 
 func (s *Server) handleGetProjectNodeRoots(w http.ResponseWriter, r *http.Request) {

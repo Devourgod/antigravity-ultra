@@ -396,9 +396,11 @@ type NodeInfo struct {
 	Arch          string         `json:"arch"`
 	Hostname      string         `json:"hostname,omitempty"`
 	Engines       []EngineStatus `json:"engines"`
-	DefaultEngine string         `json:"defaultEngine"`
-	WorkspaceRoot string         `json:"workspaceRoot,omitempty"`
-	RunningTurns  int            `json:"runningTurns"`
+	DefaultEngine   string         `json:"defaultEngine"`
+	WorkspaceRoot   string         `json:"workspaceRoot,omitempty"`
+	BinarySHA256    string         `json:"binarySha256,omitempty"`
+	UpdateAvailable bool           `json:"updateAvailable,omitempty"`
+	RunningTurns    int            `json:"runningTurns"`
 	LastSeenAt    *time.Time     `json:"lastSeenAt,omitempty"`
 	CreatedAt     *time.Time     `json:"createdAt,omitempty"`
 }

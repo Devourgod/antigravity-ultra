@@ -643,3 +643,101 @@ func TestNodeWorkspaceRootAutoDerivesAndCreatesRemoteProjectDir(t *testing.T) {
 	agentCancel()
 	<-agentDone
 }
+
+func TestNodeBinaryDistributionEndpointsAndRBAC(t *testing.T) {
+	srv, store, _, _, _, _ := newSecurityTestEnv(t)
+	ctx := context.Background()
+
+	// Enable multi-user RBAC so node token vs admin enforcement is strictly exercised.
+	admin, err := store.CreateInitialAdmin(ctx, "admin2", "Admin", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminSes, err := store.CreateSession(ctx, admin.ID, "adm", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, nodeToken, err := store.CreateNode(ctx, "UpdWin", "agy")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeWinBin := append([]byte{'M', 'Z', 0x90, 0x00}, []byte("agu-windows-dist-payload-v99")...)
+	binPath := filepath.Join(t.TempDir(), "agu-windows-amd64.exe")
+	if err := os.WriteFile(binPath, fakeWinBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binSHA, binSize, err := nodes.FileSHA256(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.rt.NodeHub().SetBinaryResolver(func(osName, arch string) nodes.BinaryMeta {
+		if osName == "windows" && arch == "amd64" {
+			return nodes.BinaryMeta{Available: true, OS: osName, Arch: arch, SHA256: binSHA, Size: binSize, Path: binPath}
+		}
+		return nodes.BinaryMeta{Available: false, OS: osName, Arch: arch}
+	})
+
+	h := srv.Handler()
+
+	// 1. Node token can query /api/nodes/binary/meta
+	reqMeta := httptest.NewRequest(http.MethodGet, "/api/nodes/binary/meta?os=windows&arch=amd64", nil)
+	reqMeta.Header.Set("X-AGU-Node-Token", nodeToken)
+	recMeta := httptest.NewRecorder()
+	h.ServeHTTP(recMeta, reqMeta)
+	if recMeta.Code != http.StatusOK {
+		t.Fatalf("binary meta status=%d body=%s", recMeta.Code, recMeta.Body.String())
+	}
+	var gotMeta nodes.BinaryMeta
+	if err := json.Unmarshal(recMeta.Body.Bytes(), &gotMeta); err != nil {
+		t.Fatal(err)
+	}
+	if !gotMeta.Available || gotMeta.SHA256 != binSHA || gotMeta.Size != binSize {
+		t.Fatalf("unexpected meta: %+v", gotMeta)
+	}
+
+	// 2. Node token can download /api/nodes/binary/download uncompressed even when Accept-Encoding: gzip
+	reqDL := httptest.NewRequest(http.MethodGet, "/api/nodes/binary/download?os=windows&arch=amd64", nil)
+	reqDL.Header.Set("X-AGU-Node-Token", nodeToken)
+	reqDL.Header.Set("Accept-Encoding", "gzip")
+	recDL := httptest.NewRecorder()
+	h.ServeHTTP(recDL, reqDL)
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("binary download status=%d body=%s", recDL.Code, recDL.Body.String())
+	}
+	if recDL.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected binary download to bypass gzip, got Content-Encoding=%q", recDL.Header().Get("Content-Encoding"))
+	}
+	if recDL.Header().Get("X-AGU-Binary-SHA256") != binSHA || !bytes.Equal(recDL.Body.Bytes(), fakeWinBin) {
+		t.Fatalf("downloaded payload or SHA header mismatch")
+	}
+
+	// 3. Node token MUST be forbidden from calling POST /api/nodes/{id}/update
+	reqNodeUpd := httptest.NewRequest(http.MethodPost, "/api/nodes/"+node.ID+"/update", strings.NewReader(`{}`))
+	reqNodeUpd.Header.Set("X-AGU-Node-Token", nodeToken)
+	reqNodeUpd.Header.Set("Content-Type", "application/json")
+	recNodeUpd := httptest.NewRecorder()
+	h.ServeHTTP(recNodeUpd, reqNodeUpd)
+	if recNodeUpd.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for node token on POST /api/nodes/{id}/update, got %d", recNodeUpd.Code)
+	}
+
+	// 4. Invalid platform returns 400
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/nodes/binary/meta?os=../../etc&arch=amd64", nil)
+	reqBad.Header.Set("X-AGU-Node-Token", nodeToken)
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid platform, got %d", recBad.Code)
+	}
+
+	// 5. Admin calling POST /api/nodes/{id}/update on offline node returns 409 Conflict
+	reqAdmUpd := httptest.NewRequest(http.MethodPost, "/api/nodes/"+node.ID+"/update", strings.NewReader(`{}`))
+	reqAdmUpd.Header.Set("Authorization", "Bearer "+adminSes)
+	reqAdmUpd.Header.Set("Content-Type", "application/json")
+	recAdmUpd := httptest.NewRecorder()
+	h.ServeHTTP(recAdmUpd, reqAdmUpd)
+	if recAdmUpd.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for offline node update, got %d body=%s", recAdmUpd.Code, recAdmUpd.Body.String())
+	}
+}

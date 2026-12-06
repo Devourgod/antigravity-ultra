@@ -232,6 +232,11 @@ export const api = {
     request<{ node: NodeInfo; token: string }>(`/api/nodes/${encodeURIComponent(id)}/rotate-token`, {
       method: 'POST',
     }),
+  triggerNodeUpdate: (id: string) =>
+    request<{ ok: boolean; sha256?: string; size?: number }>(
+      `/api/nodes/${encodeURIComponent(id)}/update`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
   getProjectNodeRoots: (projectId: string) =>
     request<Record<string, string>>(`/api/projects/${encodeURIComponent(projectId)}/node-roots`),
   setProjectNodeRoot: (projectId: string, nodeId: string, rootPath: string) =>
