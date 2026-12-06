@@ -116,7 +116,12 @@ export function ModelPicker({
   const [saving, setSaving] = useState(false);
   const [hoveredFamily, setHoveredFamily] = useState<string | null>(null);
   const [mobileFamily, setMobileFamily] = useState<string | null>(null);
-  const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number; flipSubLeft: boolean } | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    flipSubLeft: boolean;
+  } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
 
@@ -156,21 +161,24 @@ export function ModelPicker({
       const subW = 178;
       const vw = window.innerWidth;
       const vh = window.innerHeight;
-      const bottom = Math.max(12, vh - rect.top + 8);
+      const openDown = rect.top < 320 && vh - rect.bottom > rect.top;
+      const verticalPos = openDown
+        ? { top: Math.min(vh - 60, rect.bottom + 8) }
+        : { bottom: Math.max(12, vh - rect.top + 8) };
       // Prefer placing main menu aligned to trigger left with submenu on the right;
       // if there isn't room for both on the right, flip submenu to the left or clamp left.
       const fitsRight = rect.left + mainW + subW <= vw - 12;
       if (fitsRight) {
-        setPopoverPos({ left: Math.max(12, rect.left), bottom, flipSubLeft: false });
+        setPopoverPos({ left: Math.max(12, rect.left), ...verticalPos, flipSubLeft: false });
       } else {
         const clampedLeft = Math.max(12, Math.min(rect.left, vw - mainW - 12));
         const fitsSubLeft = clampedLeft - subW >= 12;
         if (fitsSubLeft) {
-          setPopoverPos({ left: clampedLeft - subW, bottom, flipSubLeft: true });
+          setPopoverPos({ left: clampedLeft - subW, ...verticalPos, flipSubLeft: true });
         } else {
           setPopoverPos({
             left: Math.max(12, vw - mainW - subW - 12),
-            bottom,
+            ...verticalPos,
             flipSubLeft: false,
           });
         }
@@ -273,10 +281,16 @@ export function ModelPicker({
           <div
             style={
               popoverPos
-                ? { left: `${popoverPos.left}px`, bottom: `${popoverPos.bottom}px` }
+                ? {
+                    left: `${popoverPos.left}px`,
+                    ...(popoverPos.top !== undefined ? { top: `${popoverPos.top}px` } : {}),
+                    ...(popoverPos.bottom !== undefined ? { bottom: `${popoverPos.bottom}px` } : {}),
+                  }
                 : undefined
             }
-            className={`hidden sm:flex items-end gap-1.5 fixed z-[70] ${
+            className={`hidden sm:flex ${
+              popoverPos?.top !== undefined ? 'items-start' : 'items-end'
+            } gap-1.5 fixed z-[70] ${
               popoverPos?.flipSubLeft ? 'flex-row-reverse' : 'flex-row'
             }`}
           >

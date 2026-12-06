@@ -17,12 +17,13 @@ import (
 // mcpServer exposes AGU's project context, memory, todos, artifacts, decisions,
 // and verification spawning to @google/gemini-cli over stdio MCP.
 type mcpServer struct {
-	base    string
-	token   string
-	project string
-	thread  string
-	role    string // standard | studio | autopilot-build | autopilot-review
-	client  *http.Client
+	base        string
+	token       string
+	tokenHeader string
+	project     string
+	thread      string
+	role        string // standard | studio
+	client      *http.Client
 }
 
 func runMCP(args []string) error {
@@ -31,7 +32,7 @@ func runMCP(args []string) error {
 	token := fs.String("token", "", "访问令牌")
 	project := fs.String("project", "", "项目 ID")
 	thread := fs.String("thread", "", "会话 ID")
-	role := fs.String("role", "", "会话角色（standard | studio | autopilot-build | autopilot-review）")
+	role := fs.String("role", "", "会话角色（standard | studio）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -50,13 +51,18 @@ func runMCP(args []string) error {
 	if tok == "" {
 		tok = strings.TrimSpace(os.Getenv("AGU_MCP_TOKEN"))
 	}
+	hdr := strings.TrimSpace(os.Getenv("AGU_MCP_HEADER"))
+	if hdr == "" {
+		hdr = "X-AGU-Token"
+	}
 	s := &mcpServer{
-		base:    strings.TrimRight(*server, "/"),
-		token:   tok,
-		project: *project,
-		thread:  *thread,
-		role:    r,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		base:        strings.TrimRight(*server, "/"),
+		token:       tok,
+		tokenHeader: hdr,
+		project:     *project,
+		thread:      *thread,
+		role:        r,
+		client:      &http.Client{Timeout: 60 * time.Second},
 	}
 	return s.serve(os.Stdin, os.Stdout)
 }
@@ -174,12 +180,10 @@ func (s *mcpServer) tools() []map[string]any {
 		tool("agu_publish_artifact", "上传单个本地文件到工作台（支持 HTML 试玩包、PNG/JPG/WebP 图片、MP3/WAV 音频、MP4 视频、Markdown、APK/ZIP 等任意单文件），自动生成局域网和公网手机都能直接预览/下载的访问链接；也兼容直接传 content 内联发布文本。凡是要发给用户查看、试玩或下载的文件，直接传 file_path 上传并引用返回的链接，不要只发本地磁盘路径。",
 			`{"type":"object","properties":{"file_path":{"type":"string","description":"推荐：要上传的本地单文件路径（项目内相对路径或绝对路径，如 dist/play.html、concepts/hero.png、build/app.apk）"},"name":{"type":"string","description":"可选显示文件名（留空自动取原文件名；同名覆盖升级版本号）"},"kind":{"type":"string","enum":["html","markdown","image","audio","video","file","diff"],"description":"可选（留空按文件后缀自动识别）"},"content":{"type":"string","description":"可选：不传 file_path 时可直接内联发布文本/Markdown 内容"}}}`),
 	}
-	if s.role != "autopilot-review" {
-		list = append(list,
-			tool("agu_write_memory", "沉淀跨任务有价值的决策、规范、用户偏好或踩坑记录。默认写入当前项目；仅当用户明确要求记入全局/公共记忆时传 scope=global。",
-				`{"type":"object","properties":{"path":{"type":"string"},"title":{"type":"string"},"applies_when":{"type":"string"},"body":{"type":"string"},"pinned":{"type":"boolean"},"scope":{"type":"string","enum":["project","global"]}},"required":["path","title","body"]}`),
-		)
-	}
+	list = append(list,
+		tool("agu_write_memory", "沉淀跨任务有价值的决策、规范、用户偏好或踩坑记录。默认写入当前项目；仅当用户明确要求记入全局/公共记忆时传 scope=global。",
+			`{"type":"object","properties":{"path":{"type":"string"},"title":{"type":"string"},"applies_when":{"type":"string"},"body":{"type":"string"},"pinned":{"type":"boolean"},"scope":{"type":"string","enum":["project","global"]}},"required":["path","title","body"]}`),
+	)
 	if s.role == "standard" || s.role == "studio" {
 		list = append(list,
 			tool("agu_ask_user", "仅在遇到真正的大方向或破坏性分叉时，在工作台生成 2-4 个选项的决定卡并暂停等用户拍板；日常小细节请直接自主决策，勿滥用。",
@@ -200,12 +204,6 @@ func (s *mcpServer) tools() []map[string]any {
 				`{"type":"object","properties":{}}`),
 			tool("agu_create_project", "在 AGU 工作台中注册一个新项目（如目录尚未创建可设 create_dir=true）。",
 				`{"type":"object","properties":{"name":{"type":"string"},"root":{"type":"string"},"goal":{"type":"string"},"instructions":{"type":"string"},"create_dir":{"type":"boolean"},"inherit_global_memory":{"type":"boolean"}},"required":["name","root"]}`),
-			tool("agu_start_autopilot", "为指定业务项目启动多小时「通宵值守（Autopilot）」持续迭代循环（常驻研发会话 + 独立体验官直观试玩反馈，过程完整保留、不自动归档）。",
-				`{"type":"object","properties":{"project_id":{"type":"string","description":"目标业务项目 ID（工作室总控必须显式指定）"},"title":{"type":"string","description":"值守任务标题"},"goal":{"type":"string","description":"总目标、制作标准与核心体验要求"},"review_prompt":{"type":"string","description":"可选：本次任务专属的体验审查侧重点（最高优先级，留空则走设置面板默认体验官视角）"},"duration_hours":{"type":"number","description":"持续值守小时数，默认 10，最大 24"},"review_every":{"type":"integer","description":"每几轮由独立体验官试玩反馈一次（默认 1；设 0 为纯单会话持续研发）"},"max_rounds":{"type":"integer","description":"最大轮次上限，默认 30"},"model":{"type":"string","description":"可选模型覆写"}},"required":["project_id","goal"]}`),
-			tool("agu_list_autopilots", "查看当前运行中、已暂停及近期的通宵值守（Autopilot）任务进度。",
-				`{"type":"object","properties":{"project_id":{"type":"string","description":"可选，按项目 ID 筛选"}}}`),
-			tool("agu_stop_autopilot", "停止指定的通宵值守任务并取消其当前活跃轮次。",
-				`{"type":"object","properties":{"autopilot_id":{"type":"string","description":"值守任务 ID（如 ap_xxx）"}},"required":["autopilot_id"]}`),
 		)
 	}
 	return list
@@ -260,9 +258,6 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return fmt.Sprintf("# %s (v%d)\n适用：%s\n\n%s", res.Memory.Title, res.Memory.Version, res.Memory.AppliesWhen, res.Body), false
 
 	case "agu_write_memory":
-		if s.role == "autopilot-review" {
-			return "只读体验官会话禁止写入记忆。", true
-		}
 		var in struct {
 			Path        string `json:"path"`
 			Title       string `json:"title"`
@@ -383,9 +378,6 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 		return res.Result, false
 
 	case "agu_ask_user":
-		if s.role == "autopilot-build" || s.role == "autopilot-review" {
-			return "通宵值守模式禁止向用户弹决定卡，请直接按工程/体验最佳实践自主决策继续推进。", true
-		}
 		var in struct {
 			Question string `json:"question"`
 			Options  []struct {
@@ -582,128 +574,6 @@ func (s *mcpServer) call(name string, args json.RawMessage) (string, bool) {
 			return err.Error(), true
 		}
 		return fmt.Sprintf("已向项目 %s 的协调器（管家）发送消息。", target), false
-
-	case "agu_start_autopilot":
-		if s.role != "studio" && s.project != "prj_studio_hq" {
-			return "仅工作室总控会话可启动通宵值守。", true
-		}
-		var in struct {
-			ProjectID     string  `json:"project_id"`
-			Title         string  `json:"title"`
-			Goal          string  `json:"goal"`
-			ReviewPrompt  string  `json:"review_prompt"`
-			DurationHours float64 `json:"duration_hours"`
-			ReviewEvery   *int    `json:"review_every"`
-			MaxRounds     int     `json:"max_rounds"`
-			Model         string  `json:"model"`
-		}
-		_ = json.Unmarshal(args, &in)
-		target, err := s.resolveTargetProject(in.ProjectID)
-		if err != nil {
-			return err.Error(), true
-		}
-		if target == "prj_studio_hq" {
-			return "请在 project_id 中指定具体的业务项目（可先用 agu_list_projects 查看项目 ID），工作室总控本身不能直接值守。", true
-		}
-		if in.DurationHours <= 0 {
-			in.DurationHours = 10
-		}
-		bodyMap := map[string]any{
-			"title":         in.Title,
-			"goal":          in.Goal,
-			"reviewPrompt":  in.ReviewPrompt,
-			"durationHours": in.DurationHours,
-			"maxRounds":     in.MaxRounds,
-			"model":         in.Model,
-		}
-		if in.ReviewEvery != nil {
-			bodyMap["reviewEvery"] = *in.ReviewEvery
-		}
-		payload, _ := json.Marshal(bodyMap)
-		var ap struct {
-			ID              string `json:"id"`
-			ProjectID       string `json:"projectId"`
-			ProjectName     string `json:"projectName"`
-			Title           string `json:"title"`
-			DurationMinutes int    `json:"durationMinutes"`
-			DeadlineAt      string `json:"deadlineAt"`
-			MaxRounds       int    `json:"maxRounds"`
-			ReviewEvery     int    `json:"reviewEvery"`
-		}
-		if err := s.postJSON(fmt.Sprintf("/api/projects/%s/autopilots", target), payload, &ap); err != nil {
-			return err.Error(), true
-		}
-		return fmt.Sprintf("已为项目「%s」(%s) 启动通宵值守 %s「%s」：时长 %d 分钟（预计截止 %s），最多 %d 轮，每 %d 轮自动独立审查。AGU 后台将自动驱动开发→独立审查→持续优化循环。",
-			ap.ProjectName, ap.ProjectID, ap.ID, ap.Title, ap.DurationMinutes, ap.DeadlineAt, ap.MaxRounds, ap.ReviewEvery), false
-
-	case "agu_list_autopilots":
-		if s.role != "studio" && s.project != "prj_studio_hq" {
-			return "仅工作室总控会话可查询全局值守任务。", true
-		}
-		var in struct {
-			ProjectID string `json:"project_id"`
-		}
-		_ = json.Unmarshal(args, &in)
-		q := ""
-		if strings.TrimSpace(in.ProjectID) != "" {
-			target, err := s.resolveTargetProject(in.ProjectID)
-			if err != nil {
-				return err.Error(), true
-			}
-			q = "?projectId=" + url.QueryEscape(target)
-		} else if s.project != "prj_studio_hq" {
-			q = "?projectId=" + url.QueryEscape(s.project)
-		}
-		var list []struct {
-			ID             string `json:"id"`
-			ProjectID      string `json:"projectId"`
-			ProjectName    string `json:"projectName"`
-			Title          string `json:"title"`
-			Status         string `json:"status"`
-			Phase          string `json:"phase"`
-			CurrentRound   int    `json:"currentRound"`
-			MaxRounds      int    `json:"maxRounds"`
-			DeadlineAt     string `json:"deadlineAt"`
-			ActiveThreadID string `json:"activeThreadId"`
-			LastSummary    string `json:"lastSummary"`
-		}
-		if err := s.getJSON("/api/autopilots"+q, &list); err != nil {
-			return err.Error(), true
-		}
-		if len(list) == 0 {
-			return "当前没有通宵值守任务。", false
-		}
-		var b strings.Builder
-		for _, ap := range list {
-			fmt.Fprintf(&b, "- [%s] 项目:%s(%s) | 「%s」| 状态:%s | 阶段:%s | 轮次:%d/%d | 截止:%s | 活跃会话:%s\n",
-				ap.ID, ap.ProjectName, ap.ProjectID, ap.Title, ap.Status, ap.Phase, ap.CurrentRound, ap.MaxRounds, ap.DeadlineAt, ap.ActiveThreadID)
-			if ap.LastSummary != "" {
-				fmt.Fprintf(&b, "  最新摘要：%s\n", clipText(strings.ReplaceAll(ap.LastSummary, "\n", " "), 180))
-			}
-		}
-		return b.String(), false
-
-	case "agu_stop_autopilot":
-		if s.role != "studio" && s.project != "prj_studio_hq" {
-			return "仅工作室总控会话可停止通宵值守。", true
-		}
-		var in struct {
-			AutopilotID string `json:"autopilot_id"`
-		}
-		_ = json.Unmarshal(args, &in)
-		id := strings.TrimSpace(in.AutopilotID)
-		if id == "" {
-			return "缺少 autopilot_id。", true
-		}
-		var ap struct {
-			ID     string `json:"id"`
-			Title  string `json:"title"`
-			Status string `json:"status"`
-		}
-		if err := s.postJSON(fmt.Sprintf("/api/autopilots/%s/stop", url.PathEscape(id)), []byte("{}"), &ap); err != nil {
-			return err.Error(), true
-		}
-		return fmt.Sprintf("已停止通宵值守 %s「%s」（状态：%s）。", ap.ID, ap.Title, ap.Status), false
 	}
 	return "未知工具：" + name, true
 }
@@ -725,7 +595,11 @@ func (s *mcpServer) getJSON(path string, out any) error {
 		return err
 	}
 	if s.token != "" {
-		req.Header.Set("X-AGU-Token", s.token)
+		hdr := s.tokenHeader
+		if hdr == "" {
+			hdr = "X-AGU-Token"
+		}
+		req.Header.Set(hdr, s.token)
 	}
 	res, err := s.client.Do(req)
 	if err != nil {
@@ -746,7 +620,11 @@ func (s *mcpServer) postJSON(path string, body []byte, out any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.token != "" {
-		req.Header.Set("X-AGU-Token", s.token)
+		hdr := s.tokenHeader
+		if hdr == "" {
+			hdr = "X-AGU-Token"
+		}
+		req.Header.Set(hdr, s.token)
 	}
 	res, err := s.client.Do(req)
 	if err != nil {

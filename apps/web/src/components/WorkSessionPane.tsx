@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   FileText,
+  FolderGit2,
   GitBranch,
   Globe,
   Loader2,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Square,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type {
@@ -25,12 +27,16 @@ import type {
   DecisionOption,
   DiffFile,
   ModelOption,
+  NodeInfo,
+  Project,
   ProjectWebPage,
   RunHealth,
+  SystemStatus,
   ThreadDetail,
   ThreadDiff,
 } from '../types';
 import { parseJSONSafe } from '../api';
+import { getEffectiveThreadTarget, isProjectRootMapped } from '../nodes';
 import { ActivityTimeline, formatActivityTitle } from './ActivityTimeline';
 import { DecisionCard, PermissionCard, fmtTokens, statusMeta } from './ActionCards';
 import { AttachmentList } from './AttachmentList';
@@ -38,9 +44,11 @@ import { Composer } from './Composer';
 import { CopyButton } from './CopyButton';
 import { Markdown } from './Markdown';
 import { ModelPicker } from './ModelPicker';
+import { NodeTargetPicker } from './NodeTargetPicker';
 
 interface WorkSessionPaneProps {
   projectId: string;
+  project?: Project | null;
   threadId: string;
   threadDetail: ThreadDetail | null;
   loadError?: string;
@@ -49,6 +57,9 @@ interface WorkSessionPaneProps {
   previewPort: string;
   resolvePreviewUrl?: (relPath: string) => string;
   readOnly?: boolean;
+  isAdmin?: boolean;
+  nodes?: NodeInfo[];
+  systemStatus?: SystemStatus;
   showActivityTrace?: boolean;
   loadingActivities?: boolean;
   onLoadMoreActivities?: () => Promise<void>;
@@ -66,6 +77,9 @@ interface WorkSessionPaneProps {
   onReload: () => void;
   onOpenThread: (threadId: string) => void;
   onSwitchMode: (mode: 'work' | 'readonly') => Promise<void>;
+  onSwitchTarget?: (target: { nodeId: string; engine: string }) => Promise<void>;
+  onOpenNodeSettings?: () => void;
+  onOpenProjectRoots?: () => void;
   models?: ModelOption[];
   defaultModel?: string;
   onSwitchModel?: (modelId: string) => Promise<void>;
@@ -115,6 +129,7 @@ function formatElapsed(since?: string): string {
 
 export function WorkSessionPane({
   projectId,
+  project,
   threadId,
   threadDetail,
   loadError,
@@ -123,6 +138,9 @@ export function WorkSessionPane({
   previewPort,
   resolvePreviewUrl,
   readOnly = false,
+  isAdmin = false,
+  nodes = [],
+  systemStatus,
   showActivityTrace = false,
   loadingActivities = false,
   onLoadMoreActivities,
@@ -140,6 +158,9 @@ export function WorkSessionPane({
   onReload,
   onOpenThread,
   onSwitchMode,
+  onSwitchTarget,
+  onOpenNodeSettings,
+  onOpenProjectRoots,
   models = [],
   defaultModel = '',
   onSwitchModel,
@@ -363,6 +384,14 @@ export function WorkSessionPane({
           : '正在思考与分析…';
 
   const st = activeThread ? statusMeta(activeThread.status, activeThread.resolution) : null;
+  const resolvedTarget = getEffectiveThreadTarget(activeThread, nodes, systemStatus);
+  const targetOffline = resolvedTarget.isRemote && !resolvedTarget.online;
+  const targetUnmapped =
+    resolvedTarget.isRemote &&
+    project &&
+    project.kind !== 'studio' &&
+    project.id !== 'prj_studio_hq' &&
+    !isProjectRootMapped(project, resolvedTarget.nodeId);
 
   return (
     <section
@@ -591,6 +620,60 @@ export function WorkSessionPane({
           )}
         </div>
       </header>
+
+      {/* Session Execution Target Header Bar: Node + Engine selector right next to ModelPicker */}
+      {activeThread && (
+        <div className="shrink-0 px-3 py-1.5 border-b border-[#232a34] bg-[#0e1218] flex items-center gap-2 flex-wrap">
+          <NodeTargetPicker
+            nodeId={resolvedTarget.nodeId}
+            engine={resolvedTarget.engine}
+            nodes={nodes}
+            systemStatus={systemStatus}
+            project={project}
+            disabled={readOnly || !onSwitchTarget}
+            compact
+            onChange={async (next) => {
+              if (onSwitchTarget) await onSwitchTarget(next);
+            }}
+            onManageNodes={isAdmin ? onOpenNodeSettings : undefined}
+          />
+          {onSwitchModel && (
+            <>
+              <span className="h-3.5 w-[1px] bg-[#232a34] shrink-0" />
+              <ModelPicker
+                value={activeThread.model && activeThread.model !== 'agy-default' ? activeThread.model : ''}
+                defaultModel={defaultModel}
+                models={models}
+                disabled={readOnly}
+                onChange={onSwitchModel}
+              />
+            </>
+          )}
+          <div className="ml-auto flex items-center gap-1.5 shrink-0">
+            {targetOffline && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[#ef7a7a]/10 border border-[#ef7a7a]/35 text-[10.5px] text-[#ef7a7a]">
+                <WifiOff className="w-3 h-3 shrink-0" />
+                <span>节点离线</span>
+              </span>
+            )}
+            {targetUnmapped && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[#e2b04a]/10 border border-[#e2b04a]/35 text-[10.5px] text-[#e2b04a]">
+                <FolderGit2 className="w-3 h-3 shrink-0" />
+                <span>未映射目录</span>
+                {isAdmin && onOpenProjectRoots && (
+                  <button
+                    type="button"
+                    onClick={onOpenProjectRoots}
+                    className="ml-0.5 underline hover:text-[#f7d484] cursor-pointer"
+                  >
+                    去配置
+                  </button>
+                )}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Collapsible Diff strip if toggled from header */}
       {showDiffDrawer && (
@@ -1014,6 +1097,35 @@ export function WorkSessionPane({
               return (
                 <>
                   {/* Status banner (.now-strip) when action is needed */}
+                  {targetOffline && (
+                    <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-[9px] border border-[#ef7a7a]/35 bg-[#ef7a7a]/[0.07] mb-4 text-[12.5px]">
+                      <WifiOff className="w-4 h-4 text-[#ef7a7a] shrink-0" />
+                      <span className="text-[#e6eaf0] flex-1">
+                        远程节点「{resolvedTarget.nodeName}」当前离线，请确认目标电脑已运行{' '}
+                        <code className="px-1 py-0.5 rounded bg-[#0c0f13] text-[11.5px] font-mono text-[#cfd6e2]">
+                          agu agent
+                        </code>
+                        ，或在上方切换执行节点。
+                      </span>
+                    </div>
+                  )}
+                  {targetUnmapped && (
+                    <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-[9px] border border-[#e2b04a]/35 bg-[#e2b04a]/[0.07] mb-4 text-[12.5px]">
+                      <FolderGit2 className="w-4 h-4 text-[#e2b04a] shrink-0" />
+                      <span className="text-[#e6eaf0] flex-1">
+                        项目「{project?.name}」尚未在远程节点「{resolvedTarget.nodeName}」配置本地目录映射，派发任务前请先填写路径。
+                      </span>
+                      {isAdmin && onOpenProjectRoots && (
+                        <button
+                          type="button"
+                          onClick={onOpenProjectRoots}
+                          className="shrink-0 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium bg-[#e2b04a]/15 hover:bg-[#e2b04a]/25 border border-[#e2b04a]/40 text-[#f2c86b] cursor-pointer"
+                        >
+                          配置目录映射
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {activeThread?.status === 'waiting_decision' && (
                     <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-[9px] border border-[#232a34] bg-[#7aa7f7]/[0.04] mb-4 text-[12.5px] text-[#98a2b3]">
                       <span className="w-[6.5px] h-[6.5px] rounded-full bg-[#e2b04a] shrink-0" />
@@ -1414,17 +1526,6 @@ export function WorkSessionPane({
             hint={activeThread ? engineLabel : undefined}
             enableSlashCommands={enableSlashCommands}
             isWorkSession
-            footerLeft={
-              activeThread && onSwitchModel ? (
-                <ModelPicker
-                  value={activeThread.model && activeThread.model !== 'agy-default' ? activeThread.model : ''}
-                  defaultModel={defaultModel}
-                  models={models}
-                  disabled={readOnly}
-                  onChange={onSwitchModel}
-                />
-              ) : undefined
-            }
             isRunning={isRunning}
             queuedNotice={queuedCount > 0 ? `已排队 ${queuedCount} 条消息（本轮完成后自动执行）` : undefined}
             onInterruptQueued={queuedCount > 0 ? onInterruptQueued : undefined}

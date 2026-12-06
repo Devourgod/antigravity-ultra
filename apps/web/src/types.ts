@@ -10,6 +10,7 @@ export interface Project {
   inheritGlobalMemory?: boolean;
   lastSeq: number;
   homeNode: string;
+  nodeRoots?: Record<string, string>;
   myRole?: ProjectRole;
   createdAt: string;
 }
@@ -29,40 +30,10 @@ export interface StudioProjectSummary {
   updatedAt?: string;
 }
 
-export type AutopilotStatus = 'running' | 'paused' | 'completed' | 'stopped' | 'failed';
-export type AutopilotPhase = 'build' | 'review';
-
-export interface Autopilot {
-  id: string;
-  projectId: string;
-  projectName?: string;
-  title: string;
-  goal: string;
-  reviewPrompt?: string;
-  status: AutopilotStatus;
-  phase: AutopilotPhase;
-  durationMinutes: number;
-  deadlineAt: string;
-  currentRound: number;
-  maxRounds: number;
-  reviewEvery: number;
-  model?: string;
-  activeThreadId?: string;
-  buildThreadId?: string;
-  reviewThreadId?: string;
-  lastReviewNotes?: string;
-  consecutiveErrors: number;
-  lastSummary?: string;
-  createdAt: string;
-  updatedAt: string;
-  finishedAt?: string;
-}
-
 export interface StudioOverview {
   project: Project;
   projects: StudioProjectSummary[];
   globalMemoryStats?: MemoryStats;
-  autopilots?: Autopilot[];
 }
 
 export interface AuthUser {
@@ -145,6 +116,8 @@ export interface Thread {
   resolution: 'open' | 'resolved';
   execMode?: 'direct' | 'worktree';
   workspaceRef?: string;
+  nodeId?: string;
+  engine?: string;
   model?: string;
   createdAt: string;
   updatedAt: string;
@@ -363,7 +336,6 @@ export interface ProjectDetail {
   pulse: Record<string, ThreadPulse>;
   artifacts?: Artifact[];
   webPages?: ProjectWebPage[];
-  autopilots?: Autopilot[];
 }
 
 export interface RunHealth {
@@ -397,11 +369,38 @@ export interface ModelOption {
   name: string;
 }
 
+export interface EngineStatus {
+  engine: 'agy' | 'claude' | 'gemini-cli' | string;
+  available: boolean;
+  binary?: string;
+  resolvedPath?: string;
+  fallbackNpx?: boolean;
+  models?: ModelOption[];
+}
+
+export interface NodeInfo {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  os: string;
+  arch: string;
+  hostname?: string;
+  engines: EngineStatus[];
+  defaultEngine: string;
+  runningTurns: number;
+  lastSeenAt?: string;
+  createdAt?: string;
+}
+
 export interface SystemStatus {
   provider: string;
-  cliEngine: 'agy' | 'gemini-cli';
+  cliEngine: 'agy' | 'claude' | 'gemini-cli';
   agyAvailable: boolean;
   agyResolvedPath?: string;
+  claudeAvailable?: boolean;
+  claudeResolvedPath?: string;
+  engines?: EngineStatus[];
   apiKeyConfigured: boolean;
   oauthConfigured: boolean;
   cliAuthMode: 'oauth' | 'apikey';
@@ -422,13 +421,11 @@ export interface PromptsConfig {
   sessionWork?: string;
   memoryScribe?: string;
   memoryCurator?: string;
-  autopilotBuild?: string;
-  autopilotReview?: string;
 }
 
 export interface Settings {
-  provider: 'agy' | 'gemini-cli' | 'gemini' | 'mock';
-  cliEngine: 'agy' | 'gemini-cli';
+  provider: 'agy' | 'claude' | 'gemini-cli' | 'gemini' | 'mock';
+  cliEngine: 'agy' | 'claude' | 'gemini-cli';
   apiKeyConfigured: boolean;
   oauthConfigured: boolean;
   cliAuthMode: 'oauth' | 'apikey';

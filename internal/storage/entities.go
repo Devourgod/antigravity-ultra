@@ -200,7 +200,13 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 	if err == sql.ErrNoRows {
 		return p, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return p, err
+	}
+	if roots, rerr := s.ProjectNodeRoots(ctx, p.ID); rerr == nil && len(roots) > 0 {
+		p.NodeRoots = roots
+	}
+	return p, nil
 }
 
 func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
@@ -218,7 +224,19 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 		}
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		if allRoots, rerr := s.allProjectNodeRoots(ctx); rerr == nil && len(allRoots) > 0 {
+			for i := range out {
+				if roots := allRoots[out[i].ID]; len(roots) > 0 {
+					out[i].NodeRoots = roots
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) UpdateProject(ctx context.Context, id, name, goal, instructions string) error {
@@ -272,17 +290,20 @@ func (s *Store) DeleteProject(ctx context.Context, id string) error {
 
 // ---------- threads ----------
 
-const threadCols = `id, project_id, kind, parent_id, title, mode, status, resolution, exec_mode, workspace_ref, cli_session_id, model, created_at, updated_at, closed_at`
+const threadCols = `id, project_id, kind, parent_id, title, mode, status, resolution, exec_mode, workspace_ref, cli_session_id, node_id, engine, model, created_at, updated_at, closed_at`
 
 func scanThread(sc interface{ Scan(...any) error }) (domain.Thread, error) {
 	var t domain.Thread
 	var created, updated string
 	var closed sql.NullString
 	err := sc.Scan(&t.ID, &t.ProjectID, &t.Kind, &t.ParentID, &t.Title, &t.Mode, &t.Status, &t.Resolution,
-		&t.ExecMode, &t.WorkspaceRef, &t.CLISessionID, &t.Model,
+		&t.ExecMode, &t.WorkspaceRef, &t.CLISessionID, &t.NodeID, &t.Engine, &t.Model,
 		&created, &updated, &closed)
 	if err != nil {
 		return t, err
+	}
+	if strings.TrimSpace(t.NodeID) == "" {
+		t.NodeID = domain.LocalNodeID
 	}
 	t.CreatedAt = ParseTime(created)
 	t.UpdatedAt = ParseTime(updated)
@@ -304,26 +325,37 @@ func (s *Store) CoordinatorThread(ctx context.Context, projectID string) (domain
 }
 
 func (s *Store) CreateThread(ctx context.Context, projectID, kind, parentID, title, mode string) (domain.Thread, error) {
+	return s.CreateThreadWithTarget(ctx, projectID, kind, parentID, title, mode, domain.LocalNodeID, "", "")
+}
+
+func (s *Store) CreateThreadWithTarget(ctx context.Context, projectID, kind, parentID, title, mode, nodeID, engine, model string) (domain.Thread, error) {
 	if mode == "" {
 		mode = domain.ModeWork
 	}
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		nodeID = domain.LocalNodeID
+	}
+	engine = normalizeStoredEngine(engine)
+	model = strings.TrimSpace(model)
 	t := domain.Thread{
 		ID: newID("thd"), ProjectID: projectID, Kind: kind, ParentID: parentID,
 		Title: title, Mode: mode, Status: domain.StatusQueued, Resolution: domain.ResolutionOpen,
-		ExecMode: "direct",
+		ExecMode: "direct", NodeID: nodeID, Engine: engine, Model: model,
 	}
-	ts := ParseTime(now())
+	tsStr := now()
+	ts := ParseTime(tsStr)
 	t.CreatedAt, t.UpdatedAt = ts, ts
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`INSERT INTO threads(id, project_id, kind, parent_id, title, mode, status, resolution, exec_mode, created_at, updated_at)
-			 VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			t.ID, t.ProjectID, t.Kind, t.ParentID, t.Title, t.Mode, t.Status, t.Resolution, t.ExecMode, now(), now())
+			`INSERT INTO threads(id, project_id, kind, parent_id, title, mode, status, resolution, exec_mode, node_id, engine, model, created_at, updated_at)
+			 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.ID, t.ProjectID, t.Kind, t.ParentID, t.Title, t.Mode, t.Status, t.Resolution, t.ExecMode, t.NodeID, t.Engine, t.Model, tsStr, tsStr)
 		if err != nil {
 			return err
 		}
 		_, err = appendEventTx(ctx, tx, projectID, t.ID, "", "thread.created",
-			map[string]string{"title": title, "kind": kind, "mode": mode, "parentId": parentID})
+			map[string]string{"title": title, "kind": kind, "mode": mode, "parentId": parentID, "nodeId": t.NodeID, "engine": t.Engine})
 		return err
 	})
 	return t, err

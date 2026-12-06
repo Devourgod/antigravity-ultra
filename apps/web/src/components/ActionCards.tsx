@@ -13,13 +13,17 @@ import type {
   Artifact,
   Decision,
   DecisionOption,
+  NodeInfo,
   Permission,
   PermissionOption,
+  Project,
+  SystemStatus,
   Thread,
   ThreadPulse,
 } from '../types';
 import { parseJSONSafe } from '../api';
 import { Markdown } from './Markdown';
+import { ThreadTargetBadge } from './NodeTargetPicker';
 
 export function fmtTokens(n?: number): string {
   if (!n) return '';
@@ -106,6 +110,9 @@ export function DispatchSessionCard({
   active,
   threads,
   artifacts,
+  nodes = [],
+  systemStatus,
+  project,
   onOpen,
   onOpenFile,
   onOpenUrl,
@@ -118,6 +125,9 @@ export function DispatchSessionCard({
   readOnly?: boolean;
   threads?: Thread[];
   artifacts?: Artifact[];
+  nodes?: NodeInfo[];
+  systemStatus?: SystemStatus;
+  project?: Project | null;
   onOpen: (threadId: string) => void;
   onOpenFile?: (path: string) => void;
   onOpenUrl?: (url: string, title?: string) => void;
@@ -179,6 +189,12 @@ export function DispatchSessionCard({
           <span className="truncate font-medium group-hover:text-[#7aa7f7] transition-colors">
             {thread.title}
           </span>
+          <ThreadTargetBadge
+            thread={thread}
+            nodes={nodes}
+            systemStatus={systemStatus}
+            project={project}
+          />
           {isRunning ? (
             <Loader2 className="w-3.5 h-3.5 text-[#7aa7f7] animate-spin shrink-0" />
           ) : isDone ? (

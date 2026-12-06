@@ -34,7 +34,7 @@ const PROMPT_ITEMS: PromptMeta[] = [
 
 {MEMORY.md 总索引 + 所有置顶 [常驻] 记忆正文}
 
-（另附函数调用工具声明：answer / dispatch / forward / verify / inspect / read_memory / write_memory / search_memory / search_history / start_autopilot / list_autopilots / stop_autopilot，支持同轮并行多动作调用，以及最近 14 条主对话记录）`,
+（另附函数调用工具声明：answer / dispatch / forward / verify / inspect / read_memory / write_memory / search_memory / search_history，支持同轮并行多动作调用，以及最近 14 条主对话记录）`,
   },
   {
     key: 'coordinatorReport',
@@ -67,7 +67,7 @@ const PROMPT_ITEMS: PromptMeta[] = [
 
 （任务计划直接用原生 update_steps，工作台会自动同步；AGU MCP 工具按会话角色由协议原生暴露，不再在文本里重复罗列）
 
-（注：仅独立验收或体验官会话会自动附加「严禁修改业务源码」的只读约束）`,
+（注：仅独立验收或只读会话会自动附加「严禁修改业务源码」的只读约束）`,
     afterBlock: `（若重建上下文接续历史会话）
 === 早期对话脉络 ===
 - 早期用户：{前几轮诉求摘要}
@@ -111,38 +111,6 @@ const PROMPT_ITEMS: PromptMeta[] = [
 --- User 消息（系统自动拼入） ---
 所有现有主题记忆条目（含 path、[常驻] 标记、标题、适用概览、正文前 600 字）`,
   },
-  {
-    key: 'autopilotBuild',
-    shortLabel: '值守研发',
-    title: '通宵值守 · 研发主会话推进原则',
-    summary: '控制通宵值守启动常驻「[值守研发]」会话时的默认推进纪律（如何落实核心制作标准、吸收体验官反馈后发散优化、发布试玩包与安全红线）。',
-    whenUsed: '每次启动新通宵值守的常驻研发主会话时，自动拼入首轮任务说明；之后每轮都复用同一条研发会话上下文。',
-    beforeBlock: `【AGU 通宵值守 · 持续研发主会话（第 1 / N 轮）】
-项目：{项目名称} | 剩余值守时长：约 X 小时（预计截止 HH:MM）
-
-### 总目标与核心标准
-{你启动值守时填写的 goal}`,
-    afterBlock: `（后续每一轮，AGU 会直接把独立体验官的 4~8 句体验感受作为新消息发回这条持续保留的研发会话，驱动它继续发散迭代，不会清空上下文或归档会话）`,
-  },
-  {
-    key: 'autopilotReview',
-    shortLabel: '值守体验官',
-    title: '通宵值守 · 独立体验官审查视角（全局默认）',
-    summary: '控制「[值守体验]」只读体验官以什么角度看画面、试玩和给反馈。优先级：本次启动值守单独沟通/填写的审查侧重点 ＞ 这里设置的全局默认 ＞ 内置玩家体验官底稿。',
-    whenUsed: '通宵值守开启独立体验反馈时，每次体验官首次启动时注入（若本次任务单独填了专属 reviewPrompt，会置顶为最高优先级）。',
-    beforeBlock: `【AGU 通宵值守 · 独立体验官会话（严格只读，不修改源码）】
-项目：{项目名称} | 剩余值守时长：约 X 小时
-
-### 用户最初定下的总目标与核心标准
-{本次值守的 goal}
-
-### 本次任务专属体验关注点（如你在对话或弹窗中单独指定，最高优先级）
-{本次值守的 reviewPrompt}`,
-    afterBlock: `### 研发会话刚交付的本轮说明
-{研发本轮交付摘要}
-
-（体验官的整段回复会直接转达给常驻的「[值守研发]」主会话）`,
-  },
 ];
 
 function normText(s?: string): string {
@@ -179,8 +147,6 @@ export function PromptSettingsPane({
       sessionWork: cur.sessionWork || defs.sessionWork || '',
       memoryScribe: cur.memoryScribe || defs.memoryScribe || '',
       memoryCurator: cur.memoryCurator || defs.memoryCurator || '',
-      autopilotBuild: cur.autopilotBuild || defs.autopilotBuild || '',
-      autopilotReview: cur.autopilotReview || defs.autopilotReview || '',
     };
     const prevServer = prevServerRef.current;
     prevServerRef.current = incoming;

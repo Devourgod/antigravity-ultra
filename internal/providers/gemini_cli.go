@@ -279,7 +279,7 @@ func buildCLICoordinatorPrompt(req Request, includeImages bool) (string, []acp.C
 		}
 		b.WriteString("\n输出格式（只输出纯 JSON，不要 Markdown 代码块外的多余文字）：\n")
 		b.WriteString(`单个动作：{"tool":"<动作名>","arguments":{...}}` + "\n")
-		b.WriteString(`同轮并行多个动作（如一次派发多个会话或同时启动多个通宵值守）：{"calls":[{"tool":"<动作名>","arguments":{...}},...]}` + "\n")
+		b.WriteString(`同轮并行多个动作（如一次派发多个会话）：{"calls":[{"tool":"<动作名>","arguments":{...}},...]}` + "\n")
 	}
 	return b.String(), imgBlocks
 }

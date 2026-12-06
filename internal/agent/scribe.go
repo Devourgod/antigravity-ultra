@@ -40,8 +40,8 @@ func (r *Runtime) scheduleSessionMemorySync(ctx context.Context, t domain.Thread
 	if t.ProjectID == domain.StudioProjectID {
 		return
 	}
-	// Never pollute permanent project memory with read-only verification or playtester feedback threads.
-	if t.Mode == domain.ModeReadOnly || t.Mode == domain.ModeVerify || isAutopilotReviewTitle(t.Title) {
+	// Never pollute permanent project memory with read-only or verification threads.
+	if t.Mode == domain.ModeReadOnly || t.Mode == domain.ModeVerify {
 		return
 	}
 	if r.Provider().Name() == "mock" {
@@ -133,8 +133,11 @@ func (r *Runtime) runSessionMemorySync(ctx context.Context, projectID string, p 
 		}
 	}
 
+	_, nodeName, effectiveEngine := r.ResolveNodeAndEngine(ctx, t)
+	provenanceTag := fmt.Sprintf("[节点: %s | 引擎: %s]", nodeName, effectiveEngine)
+
 	userPrompt.WriteString("\n=== 刚刚完成的工作会话 ===\n")
-	fmt.Fprintf(&userPrompt, "会话 ID：%s\n会话标题：%s\n模式：%s | 结束事件：%s\n", t.ID, t.Title, t.Mode, p.Event)
+	fmt.Fprintf(&userPrompt, "会话 ID：%s\n会话标题：%s\n执行环境：%s\n模式：%s | 结束事件：%s\n", t.ID, t.Title, provenanceTag, t.Mode, p.Event)
 	if msgs, err := r.store.ListMessages(ctx, t.ID, 12); err == nil {
 		var userReqs []string
 		for _, m := range msgs {
@@ -197,6 +200,9 @@ func (r *Runtime) runSessionMemorySync(ctx context.Context, projectID string, p 
 	body := strings.TrimSpace(op.Body)
 	if path == "" || body == "" {
 		return nil
+	}
+	if !strings.Contains(body, provenanceTag) {
+		body = body + "\n\n" + provenanceTag
 	}
 	// Never overwrite a pinned project convention file automatically from topic scribe.
 	if existing, _, err := r.store.MemoryByPath(ctx, projectID, path); err == nil && existing != nil && existing.Pinned {

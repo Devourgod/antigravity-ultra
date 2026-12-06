@@ -23,7 +23,7 @@ interface SlashCommandOption {
 }
 
 const SLASH_COMMANDS: SlashCommandOption[] = [
-  { name: 'goal', label: '/goal', desc: '彻底推进直到目标完成（替代单会话长时值守）', appendSpace: true },
+  { name: 'goal', label: '/goal', desc: '彻底推进直到目标完成（持续自主迭代直至验收通过）', appendSpace: true },
   { name: 'boost', label: '/boost', desc: '深度思考、多视角规划与严格验证（类 Ultracode）', appendSpace: true },
   { name: 'teamwork', label: '/teamwork', desc: '多 Agent 团队自主协作处理大型任务', appendSpace: true },
   { name: 'swarm', label: '/swarm', desc: '多 Agent 共享任务板并行蜂群协作（预览·高配额消耗）', appendSpace: true },

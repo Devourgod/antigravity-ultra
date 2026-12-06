@@ -20,9 +20,9 @@ func TestParseCLIToolCallsSingleAndParallelBatch(t *testing.T) {
 
 	// 2. Parallel {"calls":[...]} batch
 	batchJSON := `{"calls":[
-		{"tool":"start_autopilot","arguments":{"project_id":"p1","goal":"g1"}},
-		{"tool":"start_autopilot","arguments":{"project_id":"p2","goal":"g2"}},
-		{"tool":"start_autopilot","arguments":{"project_id":"p3","goal":"g3"}}
+		{"tool":"dispatch_to_project","arguments":{"project_id":"p1","goal":"g1"}},
+		{"tool":"dispatch_to_project","arguments":{"project_id":"p2","goal":"g2"}},
+		{"tool":"dispatch_to_project","arguments":{"project_id":"p3","goal":"g3"}}
 	]}`
 	calls, ok = parseCLIToolCalls(batchJSON, nextID)
 	if !ok || len(calls) != 3 {

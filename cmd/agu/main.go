@@ -44,6 +44,8 @@ func run(args []string) error {
 	case "version":
 		fmt.Println(version)
 		return nil
+	case "agent":
+		return runAgent(args[1:])
 	case "mcp-serve":
 		return runMCP(args[1:])
 	case "help", "-h", "--help":
@@ -58,6 +60,7 @@ func usage() {
 
 用法:
   agu serve [--listen 127.0.0.1:17890] [--data-dir .local] [--mock] [--lan]
+  agu agent --server http://host:17890 --token <节点令牌> [--name 机器名] [--root 项目ID=本地路径]
   agu status
   agu projects
   agu create --name 名称 --root 目录 [--goal 目标]
@@ -143,13 +146,35 @@ func serve(args []string) error {
 		if _, err := providers.ResolveAgyBinary(""); err == nil {
 			prov = providers.NewAgy("", cfg.Gemini.CoordinatorModel)
 			cfg.Provider = "agy"
+		} else if _, err := providers.ResolveClaudeBinary(""); err == nil {
+			fmt.Fprintln(os.Stderr, "未检测到 agy，自动降级为 Claude Code CLI。")
+			prov = providers.NewClaudeCLI("", cfg.Gemini.CoordinatorModel)
+			cfg.Provider = "claude"
+			cfg.CLI.Engine = "claude"
 		} else if _, _, _, err := providers.ResolveCLIBinary("gemini"); err == nil {
 			fmt.Fprintln(os.Stderr, "未检测到 agy，自动降级为 Gemini CLI（OAuth 订阅模式）。")
 			prov = providers.NewGeminiCLI("gemini", cfg.CLI.AuthMode, apiKey, cfg.CLI.Model)
 			cfg.Provider = "gemini-cli"
 			cfg.CLI.Engine = "gemini-cli"
 		} else {
-			fmt.Fprintln(os.Stderr, "未检测到 agy 或 gemini CLI，临时降级为 Mock 演示模式。")
+			fmt.Fprintln(os.Stderr, "未检测到 agy、claude 或 gemini CLI，临时降级为 Mock 演示模式。")
+			prov = providers.NewMock()
+			cfg.Provider = "mock"
+		}
+	case cfg.Provider == "claude":
+		bin := ""
+		if cfg.CLI.Engine == "claude" {
+			bin = cfg.CLI.Binary
+		}
+		if _, err := providers.ResolveClaudeBinary(bin); err == nil {
+			prov = providers.NewClaudeCLI(bin, cfg.Gemini.CoordinatorModel)
+			cfg.Provider = "claude"
+		} else if _, err := providers.ResolveAgyBinary(""); err == nil {
+			fmt.Fprintln(os.Stderr, "未检测到 claude，自动降级为 Antigravity CLI (agy)。")
+			prov = providers.NewAgy("", cfg.Gemini.CoordinatorModel)
+			cfg.Provider = "agy"
+		} else {
+			fmt.Fprintln(os.Stderr, "未检测到 claude 或 agy CLI，临时降级为 Mock 演示模式。")
 			prov = providers.NewMock()
 			cfg.Provider = "mock"
 		}

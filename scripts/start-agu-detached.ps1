@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  以独立后台进程（脱离当前终端/IDE）启动 AGU 服务与公网反向隧道，支持 10 小时以上通宵无人值守。
+  以独立后台进程（脱离当前终端/IDE）启动 AGU 服务与公网反向隧道，支持长时后台稳定运行。
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\scripts\start-agu-detached.ps1

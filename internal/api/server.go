@@ -27,6 +27,7 @@ import (
 	"agu/internal/bus"
 	"agu/internal/config"
 	"agu/internal/domain"
+	"agu/internal/executor"
 	"agu/internal/storage"
 )
 
@@ -101,6 +102,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /api/settings", s.handlePatchSettings)
 
+	// Nodes & Multi-Machine Execution
+	mux.HandleFunc("GET /api/nodes", s.handleListNodes)
+	mux.HandleFunc("POST /api/nodes", s.handleCreateNode)
+	mux.HandleFunc("PATCH /api/nodes/{id}", s.handleUpdateNode)
+	mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
+	mux.HandleFunc("POST /api/nodes/{id}/rotate-token", s.handleRotateNodeToken)
+	mux.HandleFunc("GET /api/nodes/ws", s.handleNodeWS)
+
 	// Projects & Studio HQ
 	mux.HandleFunc("GET /api/studio", s.handleGetStudio)
 	mux.HandleFunc("GET /api/global/memories", s.handleGlobalMemories)
@@ -110,20 +119,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/projects/{id}", s.handleGetProject)
 	mux.HandleFunc("PATCH /api/projects/{id}", s.handleUpdateProject)
 	mux.HandleFunc("DELETE /api/projects/{id}", s.handleDeleteProject)
+	mux.HandleFunc("GET /api/projects/{id}/node-roots", s.handleGetProjectNodeRoots)
+	mux.HandleFunc("PUT /api/projects/{id}/node-roots", s.handleSetProjectNodeRoot)
 	mux.HandleFunc("GET /api/projects/{id}/threads", s.handleListThreads)
 	mux.HandleFunc("POST /api/projects/{id}/threads", s.handleCreateThread)
 	mux.HandleFunc("POST /api/projects/{id}/messages", s.handleProjectMessage)
 	mux.HandleFunc("GET /api/projects/{id}/events", s.handleEvents)
 	mux.HandleFunc("GET /api/projects/{id}/stream", s.handleStream)
-
-	// Autopilots (Overnight Autonomous Loops)
-	mux.HandleFunc("GET /api/autopilots", s.handleListAutopilots)
-	mux.HandleFunc("POST /api/projects/{id}/autopilots", s.handleStartAutopilot)
-	mux.HandleFunc("GET /api/autopilots/{id}", s.handleGetAutopilot)
-	mux.HandleFunc("PATCH /api/autopilots/{id}", s.handleUpdateAutopilot)
-	mux.HandleFunc("POST /api/autopilots/{id}/pause", s.handlePauseAutopilot)
-	mux.HandleFunc("POST /api/autopilots/{id}/resume", s.handleResumeAutopilot)
-	mux.HandleFunc("POST /api/autopilots/{id}/stop", s.handleStopAutopilot)
 
 	// Project Library: Artifacts, Memories, Docs, Files, Uploads
 	mux.HandleFunc("GET /api/projects/{id}/artifacts", s.handleListProjectArtifacts)
@@ -163,6 +165,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/threads/{id}/reopen", s.handleReopen)
 	mux.HandleFunc("POST /api/threads/{id}/mode", s.handleSetThreadMode)
 	mux.HandleFunc("POST /api/threads/{id}/model", s.handleSetThreadModel)
+	mux.HandleFunc("POST /api/threads/{id}/target", s.handleSetThreadTarget)
 	mux.HandleFunc("POST /api/threads/{id}/decide", s.handleDecide)
 
 	// Decisions, Permissions, Artifacts
@@ -280,7 +283,11 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.rt.SystemStatus()
 	if !s.principal(r).IsAdmin {
 		st.AgyResolvedPath = ""
+		st.ClaudeResolvedPath = ""
 		st.CLIResolvedPath = ""
+		for i := range st.Engines {
+			st.Engines[i].ResolvedPath = ""
+		}
 	}
 	writeJSON(w, 200, st)
 }
@@ -360,10 +367,10 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.rt.Config()
-	if in.Provider != nil && (*in.Provider == "agy" || *in.Provider == "gemini-cli" || *in.Provider == "gemini" || *in.Provider == "mock") {
+	if in.Provider != nil && (*in.Provider == "agy" || *in.Provider == "claude" || *in.Provider == "gemini-cli" || *in.Provider == "gemini" || *in.Provider == "mock") {
 		cfg.Provider = *in.Provider
 	}
-	if in.CLIEngine != nil && (*in.CLIEngine == "agy" || *in.CLIEngine == "gemini-cli") {
+	if in.CLIEngine != nil && (*in.CLIEngine == "agy" || *in.CLIEngine == "claude" || *in.CLIEngine == "gemini-cli") {
 		cfg.CLI.Engine = *in.CLIEngine
 	}
 	if in.APIKey != nil {
@@ -391,7 +398,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.CLIBinary != nil {
 		bin := strings.TrimSpace(*in.CLIBinary)
-		if bin != "" && bin != "agy" && bin != "gemini" {
+		if bin != "" && bin != "agy" && bin != "claude" && bin != "gemini" {
 			writeJSON(w, 400, map[string]string{"error": "安全限制：不允许通过 HTTP 修改为自定义可执行文件路径"})
 			return
 		}
@@ -437,8 +444,6 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			SessionWork:       clipPrompt(in.Prompts.SessionWork, defs.SessionWork),
 			MemoryScribe:      clipPrompt(in.Prompts.MemoryScribe, defs.MemoryScribe),
 			MemoryCurator:     clipPrompt(in.Prompts.MemoryCurator, defs.MemoryCurator),
-			AutopilotBuild:    clipPrompt(in.Prompts.AutopilotBuild, defs.AutopilotBuild),
-			AutopilotReview:   clipPrompt(in.Prompts.AutopilotReview, defs.AutopilotReview),
 		}
 	}
 	if err := s.rt.UpdateConfig(cfg); err != nil {
@@ -460,9 +465,13 @@ func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := s.principal(r)
-	if p.IsAdmin {
+	if p.IsAdmin || p.AuthKind == "node" {
+		role := domain.ProjectRoleAdmin
+		if p.AuthKind == "node" {
+			role = domain.ProjectRoleMember
+		}
 		for i := range projects {
-			projects[i].MyRole = domain.ProjectRoleAdmin
+			projects[i].MyRole = role
 		}
 		if projects == nil {
 			projects = []domain.Project{}
@@ -543,15 +552,10 @@ func (s *Server) handleGetStudio(w http.ResponseWriter, r *http.Request) {
 		summaries = append(summaries, sum)
 	}
 	_, gStats, _ := s.store.MemoryIndexWithStats(r.Context(), domain.StudioProjectID, 0, storage.DefaultMemoryIndexBudgetBytes)
-	autopilots, _ := s.visibleAutopilots(r, domain.StudioProjectID)
-	if autopilots == nil {
-		autopilots = []domain.Autopilot{}
-	}
 	writeJSONWithETag(w, r, map[string]any{
 		"project":           studio,
 		"projects":          summaries,
 		"globalMemoryStats": gStats,
-		"autopilots":        autopilots,
 	})
 }
 
@@ -757,10 +761,6 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	}
 	s.populateArtifactPreviews(r.Context(), artifacts)
 	webPages := scanProjectWebPages(project.Root)
-	autopilots, _ := s.visibleAutopilots(r, project.ID)
-	if autopilots == nil {
-		autopilots = []domain.Autopilot{}
-	}
 	var coordStatus any
 	if s.rt != nil {
 		coordStatus = s.rt.CoordinatorStatus(id)
@@ -777,7 +777,6 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 		"pulse":                  pulses,
 		"artifacts":              artifacts,
 		"webPages":               webPages,
-		"autopilots":             autopilots,
 	})
 }
 
@@ -889,6 +888,8 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		Title         string   `json:"title"`
 		Task          string   `json:"task"`
 		Mode          string   `json:"mode"` // work | readonly | verify
+		NodeID        string   `json:"nodeId"`
+		Engine        string   `json:"engine"`
 		Model         string   `json:"model"`
 		Isolated      bool     `json:"isolated"`
 		AttachmentIDs []string `json:"attachmentIds"`
@@ -921,7 +922,35 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "模型标识包含非法字符"})
 		return
 	}
-	th, err := s.rt.CreateSession(r.Context(), projectID, "", title, in.Task, mode, in.Isolated, s.attachmentJSON(r.Context(), projectID, in.AttachmentIDs), in.Model)
+	nodeID := strings.TrimSpace(in.NodeID)
+	if nodeID != "" && nodeID != domain.LocalNodeID {
+		if _, err := s.store.GetNode(r.Context(), nodeID); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "目标执行节点不存在"})
+			return
+		}
+	}
+	engine := strings.TrimSpace(in.Engine)
+	if engine != "" {
+		norm := executor.NormalizeEngine(engine)
+		switch norm {
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			engine = norm
+		default:
+			writeJSON(w, 400, map[string]string{"error": "不支持的执行引擎：" + engine})
+			return
+		}
+	}
+	th, err := s.rt.CreateSessionWithOptions(r.Context(), agent.CreateSessionOptions{
+		ProjectID:     projectID,
+		Title:         title,
+		Brief:         in.Task,
+		Mode:          mode,
+		ForceWorktree: in.Isolated,
+		Attachments:   s.attachmentJSON(r.Context(), projectID, in.AttachmentIDs),
+		NodeID:        nodeID,
+		Engine:        engine,
+		Model:         strings.TrimSpace(in.Model),
+	})
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -1217,6 +1246,359 @@ func (s *Server) handleSetThreadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, t)
+}
+
+func (s *Server) handleSetThreadTarget(w http.ResponseWriter, r *http.Request) {
+	threadID := r.PathValue("id")
+	cur, ok := s.requireThreadWrite(w, r, threadID)
+	if !ok {
+		return
+	}
+	in, err := decode[struct {
+		NodeID *string `json:"nodeId"`
+		Engine *string `json:"engine"`
+		Model  *string `json:"model"`
+	}](r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	nextNode := cur.NodeID
+	if nextNode == "" {
+		nextNode = domain.LocalNodeID
+	}
+	if in.NodeID != nil {
+		v := strings.TrimSpace(*in.NodeID)
+		if v == "" {
+			v = domain.LocalNodeID
+		}
+		if v != domain.LocalNodeID {
+			if _, err := s.store.GetNode(r.Context(), v); err != nil {
+				writeJSON(w, 400, map[string]string{"error": "目标执行节点不存在"})
+				return
+			}
+		}
+		nextNode = v
+	}
+	nextEngine := cur.Engine
+	if in.Engine != nil {
+		v := strings.TrimSpace(*in.Engine)
+		if v != "" {
+			norm := executor.NormalizeEngine(v)
+			switch norm {
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+				v = norm
+			default:
+				writeJSON(w, 400, map[string]string{"error": "不支持的执行引擎：" + v})
+				return
+			}
+		}
+		nextEngine = v
+	}
+	nextModel := cur.Model
+	if in.Model != nil {
+		v := strings.TrimSpace(*in.Model)
+		if !agent.IsValidModelName(v) {
+			writeJSON(w, 400, map[string]string{"error": "模型标识不合法或过长"})
+			return
+		}
+		nextModel = v
+	} else if nextNode != cur.NodeID || nextEngine != cur.Engine {
+		// Clear stale cross-engine model ID when switching node/engine without explicit model.
+		nextModel = ""
+	}
+	updated, err := s.store.SetThreadTarget(r.Context(), threadID, nextNode, nextEngine, nextModel)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, updated)
+}
+
+// ---------- Nodes & Project Node Roots ----------
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	isAdmin := s.principal(r).IsAdmin
+	if s.rt == nil {
+		writeJSON(w, 200, []domain.NodeInfo{})
+		return
+	}
+	nodes, err := s.rt.ListNodeInfos(r.Context(), isAdmin)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if nodes == nil {
+		nodes = []domain.NodeInfo{}
+	}
+	writeJSON(w, 200, nodes)
+}
+
+func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	in, err := decode[struct {
+		Name          string `json:"name"`
+		DefaultEngine string `json:"defaultEngine"`
+	}](r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		writeJSON(w, 400, map[string]string{"error": "节点名称不能为空"})
+		return
+	}
+	defEngine := strings.TrimSpace(in.DefaultEngine)
+	if defEngine != "" {
+		norm := executor.NormalizeEngine(defEngine)
+		switch norm {
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			defEngine = norm
+		default:
+			writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + defEngine})
+			return
+		}
+	}
+	node, rawToken, err := s.store.CreateNode(r.Context(), name, defEngine)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	var info domain.NodeInfo
+	if s.rt != nil {
+		info = s.rt.MergeRemoteNodeInfo(node, true)
+		s.rt.BroadcastNodeUpdated(r.Context(), node.ID)
+	} else {
+		created := node.CreatedAt
+		info = domain.NodeInfo{
+			ID: node.ID, Name: node.Name, Engines: []domain.EngineStatus{},
+			DefaultEngine: node.DefaultEngine, CreatedAt: &created,
+		}
+	}
+	writeJSON(w, 201, map[string]any{
+		"node":  info,
+		"token": rawToken,
+	})
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	in, err := decode[struct {
+		Name          *string `json:"name"`
+		DefaultEngine *string `json:"defaultEngine"`
+	}](r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	if id == domain.LocalNodeID {
+		if s.rt == nil {
+			writeJSON(w, 503, map[string]string{"error": "运行时未初始化"})
+			return
+		}
+		if in.DefaultEngine != nil {
+			eng := executor.NormalizeEngine(strings.TrimSpace(*in.DefaultEngine))
+			switch eng {
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			default:
+				writeJSON(w, 400, map[string]string{"error": "不支持的引擎：" + *in.DefaultEngine})
+				return
+			}
+			cfg := s.rt.Config()
+			cfg.CLI.Engine = eng
+			if err := s.rt.UpdateConfig(cfg); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+			if cfg.Path != "" {
+				if err := cfg.Save(); err != nil {
+					writeErr(w, err)
+					return
+				}
+			}
+			s.setConfig(cfg)
+		}
+		s.rt.BroadcastNodeUpdated(r.Context(), domain.LocalNodeID)
+		writeJSON(w, 200, s.rt.LocalNodeInfo(r.Context(), true))
+		return
+	}
+
+	cur, err := s.store.GetNode(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	nextName := cur.Name
+	if in.Name != nil {
+		v := strings.TrimSpace(*in.Name)
+		if v == "" {
+			writeJSON(w, 400, map[string]string{"error": "节点名称不能为空"})
+			return
+		}
+		nextName = v
+	}
+	nextEngine := cur.DefaultEngine
+	if in.DefaultEngine != nil {
+		v := strings.TrimSpace(*in.DefaultEngine)
+		if v != "" {
+			norm := executor.NormalizeEngine(v)
+			switch norm {
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+				v = norm
+			default:
+				writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + v})
+				return
+			}
+		}
+		nextEngine = v
+	}
+	updated, err := s.store.UpdateNodeMeta(r.Context(), id, nextName, nextEngine)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if s.rt != nil {
+		s.rt.BroadcastNodeUpdated(r.Context(), id)
+		writeJSON(w, 200, s.rt.MergeRemoteNodeInfo(updated, true))
+		return
+	}
+	writeJSON(w, 200, updated)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || id == domain.LocalNodeID {
+		writeJSON(w, 400, map[string]string{"error": "不能删除本机节点"})
+		return
+	}
+	if err := s.store.DeleteNode(r.Context(), id); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if s.rt != nil {
+		if nh := s.rt.NodeHub(); nh != nil {
+			nh.Disconnect(id)
+		}
+		s.rt.BroadcastNodeUpdated(r.Context(), id)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRotateNodeToken(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || id == domain.LocalNodeID {
+		writeJSON(w, 400, map[string]string{"error": "本机节点无需令牌"})
+		return
+	}
+	node, rawToken, err := s.store.RotateNodeToken(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if s.rt != nil {
+		if nh := s.rt.NodeHub(); nh != nil {
+			nh.Disconnect(id)
+		}
+		s.rt.BroadcastNodeUpdated(r.Context(), id)
+		writeJSON(w, 200, map[string]any{
+			"node":  s.rt.MergeRemoteNodeInfo(node, true),
+			"token": rawToken,
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"node":  node,
+		"token": rawToken,
+	})
+}
+
+func (s *Server) handleNodeWS(w http.ResponseWriter, r *http.Request) {
+	p := s.principal(r)
+	if p.AuthKind != "node" || p.NodeID == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "需要有效的节点令牌"})
+		return
+	}
+	if s.rt == nil || s.rt.NodeHub() == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "节点调度中心未就绪"})
+		return
+	}
+	s.rt.NodeHub().ServeWS(w, r, p.NodeID, p.NodeName)
+}
+
+func (s *Server) handleGetProjectNodeRoots(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("id")
+	if !s.requireProjectRead(w, r, projectID) {
+		return
+	}
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	roots, err := s.store.ProjectNodeRoots(r.Context(), projectID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, roots)
+}
+
+func (s *Server) handleSetProjectNodeRoot(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	projectID := r.PathValue("id")
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	in, err := decode[struct {
+		NodeID   string `json:"nodeId"`
+		RootPath string `json:"rootPath"`
+	}](r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	nodeID := strings.TrimSpace(in.NodeID)
+	if nodeID == "" || nodeID == domain.LocalNodeID {
+		writeJSON(w, 400, map[string]string{"error": "请指定有效的远程节点 ID（本机目录请直接修改项目根目录）"})
+		return
+	}
+	rootPath := strings.TrimSpace(in.RootPath)
+	if rootPath != "" {
+		if _, err := s.store.GetNode(r.Context(), nodeID); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "远程节点不存在"})
+			return
+		}
+	}
+	if err := s.store.SetProjectNodeRoot(r.Context(), projectID, nodeID, rootPath); err != nil {
+		writeErr(w, err)
+		return
+	}
+	s.hub.Publish(bus.Envelope{
+		ProjectID: projectID,
+		Type:      "project.updated",
+		At:        time.Now().UTC(),
+		Ephemeral: true,
+	})
+	roots, err := s.store.ProjectNodeRoots(r.Context(), projectID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, 200, roots)
 }
 
 func (s *Server) handleVerifyThread(w http.ResponseWriter, r *http.Request) {

@@ -320,4 +320,30 @@ var migrations = []Migration{
 			`ALTER TABLE autopilots ADD COLUMN review_thread_id TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		Version: 9,
+		Name:    "agu_v2_multi_node_agents",
+		SQL: []string{
+			`CREATE TABLE IF NOT EXISTS nodes(
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				token_hash TEXT NOT NULL UNIQUE,
+				os TEXT NOT NULL DEFAULT '',
+				arch TEXT NOT NULL DEFAULT '',
+				hostname TEXT NOT NULL DEFAULT '',
+				engines_json TEXT NOT NULL DEFAULT '[]',
+				default_engine TEXT NOT NULL DEFAULT '',
+				last_seen_at TEXT,
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS project_node_roots(
+				project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+				node_id TEXT NOT NULL,
+				root_path TEXT NOT NULL,
+				PRIMARY KEY(project_id, node_id)
+			)`,
+			`ALTER TABLE threads ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'`,
+			`ALTER TABLE threads ADD COLUMN engine TEXT NOT NULL DEFAULT ''`,
+		},
+	},
 }

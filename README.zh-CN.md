@@ -2,7 +2,7 @@
 
 # AGU · Antigravity Ultra
 
-**给 Antigravity (`agy`) / Gemini CLI 加上一个「秒查进度、自动找会话、一键并行派活」的协调器工作台**
+**给 Antigravity (`agy`) / Claude Code (`claude`) / Gemini CLI 加上一个「多机多引擎、秒查进度、自动找会话、一键并行派活」的协调器工作台**
 
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
@@ -46,7 +46,7 @@ flowchart LR
   You["你（桌面 / 手机浏览器）<br/>只管在主对话框里随口说话"] <--> Coord["轻量协调器（管家）<br/>秒查记忆与会话状态 · 自动找旧会话或并行派活"]
   Coord -->|"简单问进度 / 记偏好"| You
   Coord -->|"同主题续聊 → 自动转发"| Old["已有工作会话<br/>（无缝保留原上下文）"]
-  Coord -->|"新需求 / 多任务 → 同轮并行"| New["多个后台 ACP 工作会话<br/>（原汁原味 agy / gemini）"]
+  Coord -->|"新需求 / 多任务 → 同轮并行"| New["多个跨机后台工作会话<br/>（原汁原味 agy / claude / gemini-cli）"]
   Old & New -->|"干完活 / 需拍板 / 出了新文件"| Coord
   Old & New -->|"结束后自动记账"| Mem["项目主题记忆 + 全局记忆<br/>（下次找会话、开新活都秒懂背景）"]
   Mem -.-> Coord
@@ -65,19 +65,19 @@ flowchart LR
 - 同时推进多个项目时，不用挨个切进去问——在总控里一句话就能盘点全部项目做到哪了、一键批量新建多个项目，或顺手给某个指定项目派单。
 - **全局公共记忆**：在一个项目里踩过的坑、定好的通用规范，写进工作室全局记忆后，所有开启继承的项目每次开工都会自动生效。
 
-### 3. 后台干活依然是原汁原味的 `agy` / `gemini`（不额外花 API 钱）
-- 默认直接通过标准 ACP 协议调用你本机已登录的 **Antigravity CLI (`agy`)** 或 **Gemini CLI (`gemini`)** 订阅额度（**0 API Key**），也支持切换到 Google GenAI Go SDK 或零费用离线 `--mock` 演示模式。
+### 3. 后台干活依然是原汁原味的 `agy` / `claude` / `gemini-cli`（不额外花 API 钱）
+- 默认直接调用你本机已登录的 **Antigravity CLI (`agy`)**、**Claude Code CLI (`claude`)** 或 **Gemini CLI (`gemini`)** 订阅额度（**0 API Key**），也支持切换到 Google GenAI Go SDK 或零费用离线 `--mock` 演示模式。
 - **原生指令零干扰直通**：直接输入 `/goal`、`/boost`、`/teamwork`、`/swarm`、`/plan`、`/grill-me`、`/compact`，原样透传给底层 `agy` 执行。
 - **防冲突与兜底**：高风险改动可一键开独立 `git worktree` 隔离，做完可视化看 Diff 一键合并或丢弃；也可以随时一键拉起严格只读的「验收会话」帮忙跑构建和核查。
-- **不卡桌面**：Windows 下自动把后台干活进程设为低于正常 CPU 优先级，一边跑构建/浏览器测试一边用电脑依然顺手。
+- **不卡桌面**：Windows 下自动把后台干活进程放入 Job Object 并设为低于正常 CPU 优先级，一边跑构建/浏览器测试一边用电脑依然顺手。
 
 ### 4. 自动记忆记账，越用越顺手
-- 每次工作会话干完活，后台自动提炼这次改了什么、涉及哪些核心文件、合了没、还剩什么尾巴，更新到项目记忆里（只读验收和体验官会话会自动跳过，不污染记忆）。
+- 每次工作会话干完活，后台自动提炼这次改了什么、涉及哪些核心文件、执行节点与引擎来源（`[节点: ... | 引擎: ...]`）、合了没、还剩什么尾巴，更新到项目记忆里（只读/验收会话会自动跳过，不污染记忆）。
 - 以后不管是协调器找旧会话，还是新会话接手老模块，都不用你反复重新解释一遍前情提要。
 
-### 5. 手机异地随时看效果 + 睡前挂「通宵值守」
+### 5. 多机多引擎远程协作（`agu agent`）+ 手机异地随时看效果
+- **单中心调度多台电脑（`agu agent`）**：主电脑跑一个 AGU 中心服务，其他 Windows / Linux / macOS 电脑只需一行 `agu agent --server ... --token ...` 建立反向 WebSocket 长连接（子机无需公网 IP 或开入站端口）。在项目设置里配好「多机目录映射」后，即可在新建或切换会话时任意挑选 `本机 · agy`、`测试机B · claude` 等组合，或在协调器里直接口头指派。
 - **单文件成果直接上传预览**：AI 做完离线试玩 HTML、截图、音视频、PDF 或 APK，直接传文件路径上传到工作台，局域网和公网手机点开链接就能直接预览或下载，不再给你甩打不开的 `127.0.0.1` 或本地磁盘路径。
-- **通宵值守（Autopilot）**：睡前定好总目标和时长（最长 24 小时），后台用一个**常驻研发会话**持续打磨 + 一个**独立只读体验官**每轮真玩几分钟、用 4~8 句大白话回传玩家感受，早上起来直接看迭代成果。
 
 ### 6. 透明可改的系统提示词 & 多人协作
 - 在「设置 → 系统提示词」里可以直观看到每个角色收到的完整提示词，按你的习惯随手精简或定制，改完即刻热生效。
@@ -92,6 +92,7 @@ flowchart LR
 - **Node.js 20+**
 - **AI 后端任选其一**：
   - 本机已登录 **Antigravity CLI (`agy`)** *（默认推荐，用你现有订阅，无需 API Key）*
+  - 本机已登录 **Claude Code CLI (`claude`)** *（直接复用本地 Claude Code 登录态与订阅）*
   - 本机已登录 **Gemini CLI (`gemini`)** *（OAuth 订阅或 `GEMINI_API_KEY`）*
   - 配置 `GEMINI_API_KEY` 并在设置页切换为 **Gemini Go SDK**
   - 或直接用 `--mock` 本地离线体验（零费用、无需任何 CLI 或 Key）
@@ -124,6 +125,9 @@ go build -o bin\agu.exe ./cmd/agu
 
 # 离线零费用体验模式
 ./bin/agu serve --mock
+
+# 将另一台 Windows / Linux 电脑作为远程执行节点接入中心（令牌在「设置 → 节点管理」中生成）
+./bin/agu agent --server http://<中心机IP>:17890 --token <agu_node_token> --name "测试机B"
 ```
 
 浏览器打开 `http://127.0.0.1:17890` 即可使用。所有运行数据（数据库、配置、上传与成果文件）默认保存在 `.local/` 目录。
@@ -163,14 +167,16 @@ AGU 跑在你自己的开发机上（直接挨着代码仓库和显卡），配�
 ## 目录结构
 
 ```text
-cmd/agu/                 命令行入口、HTTP 服务启动与内置 MCP 服务（mcp-serve）
-internal/domain/         核心数据模型（项目 / 会话 / 活动流 / 权限 / 决定卡 / 值守 / Diff）
+cmd/agu/                 命令行入口、HTTP/WS 服务启动、远程节点（agent）与内置 MCP 服务（mcp-serve）
+internal/domain/         核心数据模型（项目 / 节点 / 会话 / 活动流 / 权限 / 决定卡 / Diff）
 internal/config/         配置与可热重载的系统提示词管理
-internal/storage/        纯 Go SQLite 表结构、迁移、事件流、账号鉴权、记忆与成果存储
-internal/providers/      Antigravity CLI (agy)、Gemini CLI、Gemini Go SDK 与 Mock 适配
+internal/storage/        纯 Go SQLite 表结构、迁移、节点与目录映射、事件流、账号鉴权、记忆与成果存储
+internal/providers/      Antigravity CLI (agy)、Claude Code CLI (claude)、Gemini CLI、Gemini Go SDK 与 Mock 适配
 internal/acp/            ACP JSON-RPC 2.0 客户端（流式推送、双向权限、子进程优先级）
-internal/agent/          协调器路由、ACP 会话运行时、通宵值守、Worktree Diff/合并、记忆沉淀整理
-internal/api/            HTTP + SSE 接口、成果流式预览下载、多人权限与隔离预览服务
+internal/executor/       统一的本地/远端 CLI 执行器（agy / claude / gemini-cli）
+internal/nodes/          反向 WebSocket 节点调度中心（NodeHub）与远程节点守护（agu agent）
+internal/agent/          协调器路由、多节点会话运行时、Worktree Diff/合并、记忆沉淀整理
+internal/api/            HTTP + SSE + WS 接口、节点令牌最小权限鉴权、成果流式预览下载、多人权限与隔离预览服务
 internal/bus/            进程内实时事件总线
 apps/web/                React 19 + TypeScript + Tailwind CSS v4 桌面/手机工作台
 deploy/                  Cloudflare Tunnel 与 VPS (frp + Caddy) 部署示例
