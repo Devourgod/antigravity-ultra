@@ -387,6 +387,7 @@ export interface NodeInfo {
   arch: string;
   hostname?: string;
   engines: EngineStatus[];
+  allowedEngines?: string[];
   defaultEngine: string;
   workspaceRoot?: string;
   binarySha256?: string;

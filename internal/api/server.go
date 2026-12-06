@@ -943,6 +943,12 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": "不支持的执行引擎：" + engine})
 			return
 		}
+		if s.rt != nil {
+			if err := s.rt.ValidateNodeEngine(r.Context(), nodeID, engine); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+		}
 	}
 	th, err := s.rt.CreateSessionWithOptions(r.Context(), agent.CreateSessionOptions{
 		ProjectID:     projectID,
@@ -1311,6 +1317,20 @@ func (s *Server) handleSetThreadTarget(w http.ResponseWriter, r *http.Request) {
 		// Clear stale cross-engine model ID when switching node/engine without explicit model.
 		nextModel = ""
 	}
+	if in.NodeID != nil && in.Engine == nil && nextEngine != "" && s.rt != nil {
+		// Switching node without specifying engine: if the old engine is disallowed on the new node,
+		// cleanly fall back to the new node's allowed default engine.
+		if s.rt.ValidateNodeEngine(r.Context(), nextNode, nextEngine) != nil {
+			nextEngine = ""
+			nextModel = ""
+		}
+	}
+	if nextEngine != "" && s.rt != nil {
+		if err := s.rt.ValidateNodeEngine(r.Context(), nextNode, nextEngine); err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 	updated, err := s.store.SetThreadTarget(r.Context(), threadID, nextNode, nextEngine, nextModel)
 	if err != nil {
 		writeErr(w, err)
@@ -1338,14 +1358,49 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, nodes)
 }
 
+func validateAllowedEnginesInput(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		norm := executor.NormalizeEngine(trimmed)
+		switch norm {
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			if !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		default:
+			return nil, fmt.Errorf("不支持的允许引擎：%s", trimmed)
+		}
+	}
+	return out, nil
+}
+
+func engineInList(list []string, eng string) bool {
+	for _, item := range list {
+		if item == eng {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
 	in, err := decode[struct {
-		Name          string `json:"name"`
-		DefaultEngine string `json:"defaultEngine"`
-		WorkspaceRoot string `json:"workspaceRoot"`
+		Name           string   `json:"name"`
+		DefaultEngine  string   `json:"defaultEngine"`
+		WorkspaceRoot  string   `json:"workspaceRoot"`
+		AllowedEngines []string `json:"allowedEngines"`
 	}](r)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -1354,6 +1409,11 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		writeJSON(w, 400, map[string]string{"error": "节点名称不能为空"})
+		return
+	}
+	allowed, err := validateAllowedEnginesInput(in.AllowedEngines)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
 	defEngine := strings.TrimSpace(in.DefaultEngine)
@@ -1366,11 +1426,19 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + defEngine})
 			return
 		}
+		if len(allowed) > 0 && !engineInList(allowed, defEngine) {
+			defEngine = allowed[0]
+		}
 	}
 	node, rawToken, err := s.store.CreateNode(r.Context(), name, defEngine, in.WorkspaceRoot)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
+	}
+	if len(allowed) > 0 {
+		if updated, err := s.store.SetNodeAllowedEngines(r.Context(), node.ID, allowed); err == nil {
+			node = updated
+		}
 	}
 	var info domain.NodeInfo
 	if s.rt != nil {
@@ -1380,7 +1448,8 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 		created := node.CreatedAt
 		info = domain.NodeInfo{
 			ID: node.ID, Name: node.Name, Engines: []domain.EngineStatus{},
-			DefaultEngine: node.DefaultEngine, WorkspaceRoot: node.WorkspaceRoot, CreatedAt: &created,
+			AllowedEngines: storage.ParseAllowedEngines(node.AllowedEnginesJSON),
+			DefaultEngine:  node.DefaultEngine, WorkspaceRoot: node.WorkspaceRoot, CreatedAt: &created,
 		}
 	}
 	writeJSON(w, 201, map[string]any{
@@ -1395,9 +1464,10 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	in, err := decode[struct {
-		Name          *string `json:"name"`
-		DefaultEngine *string `json:"defaultEngine"`
-		WorkspaceRoot *string `json:"workspaceRoot"`
+		Name           *string   `json:"name"`
+		DefaultEngine  *string   `json:"defaultEngine"`
+		WorkspaceRoot  *string   `json:"workspaceRoot"`
+		AllowedEngines *[]string `json:"allowedEngines"`
 	}](r)
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -1408,6 +1478,20 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 503, map[string]string{"error": "运行时未初始化"})
 			return
 		}
+		cfg := s.rt.Config()
+		changed := false
+		if in.AllowedEngines != nil {
+			allowed, err := validateAllowedEnginesInput(*in.AllowedEngines)
+			if err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+			cfg.CLI.AllowedEngines = allowed
+			if len(allowed) > 0 && !engineInList(allowed, executor.NormalizeEngine(cfg.CLI.Engine)) {
+				cfg.CLI.Engine = allowed[0]
+			}
+			changed = true
+		}
 		if in.DefaultEngine != nil {
 			eng := executor.NormalizeEngine(strings.TrimSpace(*in.DefaultEngine))
 			switch eng {
@@ -1416,8 +1500,14 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 400, map[string]string{"error": "不支持的引擎：" + *in.DefaultEngine})
 				return
 			}
-			cfg := s.rt.Config()
+			if len(cfg.CLI.AllowedEngines) > 0 && !engineInList(cfg.CLI.AllowedEngines, eng) {
+				writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("本机已限制仅允许使用：%s，不能将默认引擎设为 %s", strings.Join(cfg.CLI.AllowedEngines, " / "), eng)})
+				return
+			}
 			cfg.CLI.Engine = eng
+			changed = true
+		}
+		if changed {
 			if err := s.rt.UpdateConfig(cfg); err != nil {
 				writeJSON(w, 400, map[string]string{"error": err.Error()})
 				return
@@ -1440,6 +1530,15 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	nextAllowed := storage.ParseAllowedEngines(cur.AllowedEnginesJSON)
+	if in.AllowedEngines != nil {
+		parsed, err := validateAllowedEnginesInput(*in.AllowedEngines)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		nextAllowed = parsed
+	}
 	nextName := cur.Name
 	if in.Name != nil {
 		v := strings.TrimSpace(*in.Name)
@@ -1461,12 +1560,25 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + v})
 				return
 			}
+			if len(nextAllowed) > 0 && !engineInList(nextAllowed, v) {
+				writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("节点「%s」已限制仅允许使用：%s，不能将默认引擎设为 %s", nextName, strings.Join(nextAllowed, " / "), v)})
+				return
+			}
 		}
 		nextEngine = v
 	}
 	nextWS := cur.WorkspaceRoot
 	if in.WorkspaceRoot != nil {
 		nextWS = strings.TrimSpace(*in.WorkspaceRoot)
+	}
+	if in.AllowedEngines != nil {
+		if cur, err = s.store.SetNodeAllowedEngines(r.Context(), id, nextAllowed); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if in.DefaultEngine == nil {
+			nextEngine = cur.DefaultEngine
+		}
 	}
 	updated, err := s.store.UpdateNodeMeta(r.Context(), id, nextName, nextEngine, nextWS)
 	if err != nil {

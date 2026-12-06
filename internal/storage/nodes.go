@@ -5,13 +5,70 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"agu/internal/domain"
 )
 
-const nodeCols = `id, name, os, arch, hostname, engines_json, default_engine, workspace_root, last_seen_at, created_at`
+const nodeCols = `id, name, os, arch, hostname, engines_json, allowed_engines_json, default_engine, workspace_root, last_seen_at, created_at`
+
+// NormalizeAllowedEngines canonicalizes and deduplicates an engine allowlist,
+// keeping only supported CLI engine IDs (agy | claude | gemini-cli).
+// An empty slice means unrestricted (all detected engines allowed).
+func NormalizeAllowedEngines(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		eng := normalizeStoredEngine(item)
+		if eng == "" || seen[eng] {
+			continue
+		}
+		seen[eng] = true
+		out = append(out, eng)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func EncodeAllowedEngines(list []string) string {
+	norm := NormalizeAllowedEngines(list)
+	if len(norm) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(norm)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func ParseAllowedEngines(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "[]" {
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal([]byte(s), &list); err != nil {
+		return nil
+	}
+	return NormalizeAllowedEngines(list)
+}
+
+func containsEngine(list []string, eng string) bool {
+	for _, item := range list {
+		if item == eng {
+			return true
+		}
+	}
+	return false
+}
 
 func normalizeStoredEngine(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
@@ -40,11 +97,14 @@ func scanNode(sc interface{ Scan(...any) error }) (domain.Node, error) {
 	var n domain.Node
 	var lastSeen sql.NullString
 	var created string
-	if err := sc.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Hostname, &n.EnginesJSON, &n.DefaultEngine, &n.WorkspaceRoot, &lastSeen, &created); err != nil {
+	if err := sc.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Hostname, &n.EnginesJSON, &n.AllowedEnginesJSON, &n.DefaultEngine, &n.WorkspaceRoot, &lastSeen, &created); err != nil {
 		return n, err
 	}
 	if n.EnginesJSON == "" {
 		n.EnginesJSON = "[]"
+	}
+	if n.AllowedEnginesJSON == "" {
+		n.AllowedEnginesJSON = "[]"
 	}
 	n.CreatedAt = ParseTime(created)
 	if lastSeen.Valid && strings.TrimSpace(lastSeen.String) != "" {
@@ -74,16 +134,17 @@ func (s *Store) CreateNode(ctx context.Context, name, defaultEngine string, work
 	}
 	tsStr := now()
 	n := domain.Node{
-		ID:            newID("nd"),
-		Name:          name,
-		EnginesJSON:   "[]",
-		DefaultEngine: defaultEngine,
-		WorkspaceRoot: wsRoot,
-		CreatedAt:     ParseTime(tsStr),
+		ID:                 newID("nd"),
+		Name:               name,
+		EnginesJSON:        "[]",
+		AllowedEnginesJSON: "[]",
+		DefaultEngine:      defaultEngine,
+		WorkspaceRoot:      wsRoot,
+		CreatedAt:          ParseTime(tsStr),
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO nodes(id, name, token_hash, os, arch, hostname, engines_json, default_engine, workspace_root, created_at)
-		 VALUES(?, ?, ?, '', '', '', '[]', ?, ?, ?)`,
+		`INSERT INTO nodes(id, name, token_hash, os, arch, hostname, engines_json, allowed_engines_json, default_engine, workspace_root, created_at)
+		 VALUES(?, ?, ?, '', '', '', '[]', '[]', ?, ?, ?)`,
 		n.ID, n.Name, HashToken(rawToken), n.DefaultEngine, n.WorkspaceRoot, tsStr)
 	if err != nil {
 		return domain.Node{}, "", err
@@ -145,9 +206,32 @@ func (s *Store) UpdateNodeMeta(ctx context.Context, id, name, defaultEngine stri
 	if len(workspaceRoot) > 0 {
 		nextWS = strings.TrimSpace(workspaceRoot[0])
 	}
+	if allowed := ParseAllowedEngines(cur.AllowedEnginesJSON); len(allowed) > 0 && nextEngine != "" && !containsEngine(allowed, nextEngine) {
+		nextEngine = allowed[0]
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE nodes SET name = ?, default_engine = ?, workspace_root = ? WHERE id = ?`,
 		nextName, nextEngine, nextWS, id); err != nil {
+		return domain.Node{}, err
+	}
+	return s.GetNode(ctx, id)
+}
+
+func (s *Store) SetNodeAllowedEngines(ctx context.Context, id string, allowed []string) (domain.Node, error) {
+	id = strings.TrimSpace(id)
+	cur, err := s.GetNode(ctx, id)
+	if err != nil {
+		return domain.Node{}, err
+	}
+	norm := NormalizeAllowedEngines(allowed)
+	encoded := EncodeAllowedEngines(norm)
+	nextDefault := cur.DefaultEngine
+	if len(norm) > 0 && (nextDefault == "" || !containsEngine(norm, nextDefault)) {
+		nextDefault = norm[0]
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET allowed_engines_json = ?, default_engine = ? WHERE id = ?`,
+		encoded, nextDefault, id); err != nil {
 		return domain.Node{}, err
 	}
 	return s.GetNode(ctx, id)

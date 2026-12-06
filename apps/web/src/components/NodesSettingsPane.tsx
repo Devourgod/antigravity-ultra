@@ -22,9 +22,11 @@ import {
 import type { NodeInfo, Project } from '../types';
 import { api } from '../api';
 import {
+  KNOWN_ENGINES,
   deriveNodeProjectDir,
   engineDisplayName,
   engineShortLabel,
+  getAllowedEngineSet,
   getNodeDisplayName,
   getOrderedEnginesForNode,
   sortNodes,
@@ -94,6 +96,7 @@ export function NodesSettingsPane({
   const [newName, setNewName] = useState('');
   const [newDefaultEngine, setNewDefaultEngine] = useState('');
   const [newWorkspaceRoot, setNewWorkspaceRoot] = useState('');
+  const [newAllowedEngines, setNewAllowedEngines] = useState<string[]>([...KNOWN_ENGINES]);
   const [creating, setCreating] = useState(false);
 
   const [tokenReveal, setTokenReveal] = useState<TokenRevealState | null>(null);
@@ -162,15 +165,21 @@ export function NodesSettingsPane({
     setMsg('');
     try {
       const cleanWS = newWorkspaceRoot.trim();
+      const restricted =
+        newAllowedEngines.length > 0 && newAllowedEngines.length < KNOWN_ENGINES.length
+          ? newAllowedEngines
+          : undefined;
       const res = await api.createNode({
         name: cleanName,
         ...(newDefaultEngine ? { defaultEngine: newDefaultEngine } : {}),
         ...(cleanWS ? { workspaceRoot: cleanWS } : {}),
+        ...(restricted ? { allowedEngines: restricted } : {}),
       });
       setTokenReveal({ node: res.node, token: res.token, isRotated: false });
       setNewName('');
       setNewDefaultEngine('');
       setNewWorkspaceRoot('');
+      setNewAllowedEngines([...KNOWN_ENGINES]);
       setShowAddForm(false);
       await fetchNodes(true);
       setMsg(`已创建远程节点「${res.node.name}」，请复制下方启动命令到目标电脑运行。`);
@@ -222,6 +231,65 @@ export function NodesSettingsPane({
       setMsg(`节点已重命名为「${updated.name}」。`);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : '重命名节点失败');
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleToggleAllowedEngine = async (node: NodeInfo, engineKey: string) => {
+    const currentSet = getAllowedEngineSet(node);
+    const currentList = currentSet ? [...currentSet] : [...KNOWN_ENGINES];
+    const has = currentList.includes(engineKey);
+    let nextList: string[];
+    if (has) {
+      if (currentList.length <= 1) {
+        setErr(`节点「${getNodeDisplayName(node)}」至少需要保留 1 个允许的 CLI。`);
+        return;
+      }
+      nextList = currentList.filter((e) => e !== engineKey);
+    } else {
+      nextList = [...currentList, engineKey];
+    }
+    // Preserve canonical KNOWN_ENGINES order; if all engines are enabled, store [] (unrestricted).
+    const ordered = KNOWN_ENGINES.filter((k) => nextList.includes(k));
+    const payload = ordered.length >= KNOWN_ENGINES.length ? [] : ordered;
+
+    setBusyNodeId(node.id);
+    setErr('');
+    setMsg('');
+    try {
+      const updated = await api.updateNode(node.id, { allowedEngines: payload });
+      setNodes((prev) => {
+        const next = sortNodes(prev.map((n) => (n.id === updated.id ? updated : n)));
+        onNodesChanged?.(next);
+        return next;
+      });
+      setMsg(
+        payload.length === 0
+          ? `已放开「${getNodeDisplayName(node)}」全部 CLI 选项。`
+          : `已限制「${getNodeDisplayName(node)}」仅允许选择：${payload.join(' / ')}。`,
+      );
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : '保存允许的 CLI 失败');
+    } finally {
+      setBusyNodeId(null);
+    }
+  };
+
+  const handleResetAllowedEngines = async (node: NodeInfo) => {
+    setBusyNodeId(node.id);
+    setErr('');
+    setMsg('');
+    try {
+      const updated = await api.updateNode(node.id, { allowedEngines: [] });
+      setNodes((prev) => {
+        const next = sortNodes(prev.map((n) => (n.id === updated.id ? updated : n)));
+        onNodesChanged?.(next);
+        return next;
+      });
+      setMsg(`已恢复「${getNodeDisplayName(node)}」允许全部 CLI。`);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : '恢复全部 CLI 失败');
     } finally {
       setBusyNodeId(null);
     }
@@ -414,6 +482,49 @@ export function NodesSettingsPane({
               placeholder="例如：D:\AGU-Work 或 /home/dev/work（未单独映射的项目调用时自动在此下创建项目子目录）"
               className="w-full px-3 py-2 rounded-[8px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/55 outline-none text-[12.5px] font-mono text-[#e6eaf0] placeholder:text-[#64748b]"
             />
+          </div>
+          <div>
+            <label className="block text-[11.5px] text-[#98a2b3] mb-1.5">
+              允许选择的 CLI（取消勾选可防止误选）
+            </label>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {KNOWN_ENGINES.map((eng) => {
+                const checked = newAllowedEngines.includes(eng);
+                return (
+                  <button
+                    key={eng}
+                    type="button"
+                    onClick={() => {
+                      setNewAllowedEngines((prev) => {
+                        if (prev.includes(eng)) {
+                          if (prev.length <= 1) return prev;
+                          const next = prev.filter((x) => x !== eng);
+                          if (newDefaultEngine === eng) setNewDefaultEngine(next[0] || '');
+                          return next;
+                        }
+                        return KNOWN_ENGINES.filter((k) => prev.includes(k) || k === eng);
+                      });
+                    }}
+                    className={`h-[28px] px-2.5 rounded-[7px] border text-[11.5px] font-mono inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      checked
+                        ? 'bg-[#7aa7f7]/14 border-[#7aa7f7]/50 text-[#e6eaf0]'
+                        : 'bg-[#0c0f13] border-[#232a34] text-[#64748b] hover:text-[#98a2b3]'
+                    }`}
+                  >
+                    <span
+                      className={`w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center ${
+                        checked
+                          ? 'bg-[#7aa7f7] border-[#7aa7f7] text-[#07101c]'
+                          : 'border-[#334155]'
+                      }`}
+                    >
+                      {checked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                    </span>
+                    <span>{eng}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <span className="text-[11px] text-[#8b95a6]">
@@ -759,21 +870,93 @@ export function NodesSettingsPane({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <label className="text-[11px] text-[#8b95a6]">默认引擎</label>
-                    <select
-                      disabled={isBusy}
-                      value={node.defaultEngine || ''}
-                      onChange={(e) => void handleChangeDefaultEngine(node, e.target.value)}
-                      className="h-[28px] px-2 rounded-[6px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 text-[11.5px] font-mono text-[#e6eaf0] outline-none cursor-pointer disabled:opacity-50"
-                    >
-                      {!node.isLocal && <option value="">自动</option>}
-                      <option value="agy">agy</option>
-                      <option value="claude">claude</option>
-                      <option value="gemini-cli">gemini-cli</option>
-                    </select>
-                  </div>
+                  {(() => {
+                    const allowedSet = getAllowedEngineSet(node);
+                    const allowedOptions = allowedSet
+                      ? KNOWN_ENGINES.filter((k) => allowedSet.has(k))
+                      : [...KNOWN_ENGINES];
+                    return (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <label className="text-[11px] text-[#8b95a6]">默认引擎</label>
+                        <select
+                          disabled={isBusy}
+                          value={node.defaultEngine || ''}
+                          onChange={(e) => void handleChangeDefaultEngine(node, e.target.value)}
+                          className="h-[28px] px-2 rounded-[6px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 text-[11.5px] font-mono text-[#e6eaf0] outline-none cursor-pointer disabled:opacity-50"
+                        >
+                          {!node.isLocal && !allowedSet && <option value="">自动</option>}
+                          {allowedOptions.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    );
+                  })()}
                 </div>
+
+                {/* Allowed CLI Whitelist (prevents selecting unwanted CLIs on this node) */}
+                {(() => {
+                  const allowedSet = getAllowedEngineSet(node);
+                  const isRestricted = Boolean(allowedSet && allowedSet.size < KNOWN_ENGINES.length);
+                  return (
+                    <div className="pt-2 border-t border-[#232a34]/60 flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[11px] text-[#8b95a6] mr-0.5">允许选择的 CLI：</span>
+                        {KNOWN_ENGINES.map((engKey) => {
+                          const checked = !allowedSet || allowedSet.has(engKey);
+                          const detected = engines.find((e) => e.engine === engKey);
+                          const available = !hasEngines && !node.isLocal ? true : Boolean(detected?.available);
+                          return (
+                            <button
+                              key={engKey}
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleAllowedEngine(node, engKey)}
+                              title={
+                                checked
+                                  ? `点击禁止在此节点选择 ${engKey}（避免误选）`
+                                  : `点击允许在此节点选择 ${engKey}`
+                              }
+                              className={`h-[24px] px-2 rounded-[6px] border text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                                checked
+                                  ? 'bg-[#7aa7f7]/12 border-[#7aa7f7]/45 text-[#e6eaf0] hover:bg-[#7aa7f7]/20'
+                                  : 'bg-[#0c0f13] border-[#232a34] text-[#64748b] line-through hover:text-[#98a2b3]'
+                              }`}
+                            >
+                              <span
+                                className={`w-3 h-3 rounded-[3px] border flex items-center justify-center shrink-0 ${
+                                  checked
+                                    ? 'bg-[#7aa7f7] border-[#7aa7f7] text-[#07101c]'
+                                    : 'border-[#334155]'
+                                }`}
+                              >
+                                {checked && <Check className="w-2 h-2 stroke-[3]" />}
+                              </span>
+                              <span>{engKey}</span>
+                              {!available && (
+                                <span className="text-[9.5px] text-[#64748b] no-underline">未装</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {isRestricted ? (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleResetAllowedEngines(node)}
+                          className="text-[11px] text-[#8b95a6] hover:text-[#7aa7f7] shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          恢复全部
+                        </button>
+                      ) : (
+                        <span className="text-[10.5px] text-[#64748b] shrink-0">全部允许</span>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Default Workspace Root for remote nodes */}
                 {!node.isLocal && (() => {

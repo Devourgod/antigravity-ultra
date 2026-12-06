@@ -41,6 +41,9 @@ type GeminiConfig struct {
 type CLIConfig struct {
 	// Engine chooses the local coding agent: "agy" (Antigravity CLI), "claude" (Claude Code CLI), or "gemini-cli".
 	Engine string `json:"engine"` // agy | claude | gemini-cli
+	// AllowedEngines optionally restricts which CLIs may be selected on the local Hub node.
+	// Empty means all detected CLIs are selectable.
+	AllowedEngines []string `json:"allowedEngines,omitempty"`
 	// Binary overrides the executable path (optional; defaults from Engine).
 	Binary string `json:"binary,omitempty"`
 	// AuthMode applies to gemini-cli: "oauth" (subscription quota) or "apikey".

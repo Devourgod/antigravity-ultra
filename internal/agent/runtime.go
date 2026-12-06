@@ -354,40 +354,56 @@ func (r *Runtime) LocalRunningTurns() int {
 func (r *Runtime) LocalNodeInfo(ctx context.Context, includeResolvedPaths bool) domain.NodeInfo {
 	cfg := r.Config()
 	hostname, _ := os.Hostname()
+	allowed := storage.NormalizeAllowedEngines(cfg.CLI.AllowedEngines)
 	defEngine := cfg.CLI.Engine
 	if defEngine == "" {
 		defEngine = executor.EngineAgy
 	}
-	return domain.NodeInfo{
-		ID:            domain.LocalNodeID,
-		Name:          "本机",
-		IsLocal:       true,
-		Online:        true,
-		OS:            runtime.GOOS,
-		Arch:          runtime.GOARCH,
-		Hostname:      hostname,
-		Engines:       toDomainEngines(r.LocalEngines(ctx), includeResolvedPaths),
-		DefaultEngine: defEngine,
-		RunningTurns:  r.LocalRunningTurns(),
+	if len(allowed) > 0 && !containsStr(allowed, executor.NormalizeEngine(defEngine)) {
+		defEngine = allowed[0]
 	}
+	return domain.NodeInfo{
+		ID:             domain.LocalNodeID,
+		Name:           "本机",
+		IsLocal:        true,
+		Online:         true,
+		OS:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		Hostname:       hostname,
+		Engines:        toDomainEngines(r.LocalEngines(ctx), includeResolvedPaths),
+		AllowedEngines: allowed,
+		DefaultEngine:  defEngine,
+		RunningTurns:   r.LocalRunningTurns(),
+	}
+}
+
+func containsStr(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) domain.NodeInfo {
 	created := n.CreatedAt
+	allowed := storage.ParseAllowedEngines(n.AllowedEnginesJSON)
 	info := domain.NodeInfo{
-		ID:            n.ID,
-		Name:          n.Name,
-		IsLocal:       false,
-		Online:        false,
-		OS:            n.OS,
-		Arch:          n.Arch,
-		Hostname:      n.Hostname,
-		Engines:       []domain.EngineStatus{},
-		DefaultEngine: n.DefaultEngine,
-		WorkspaceRoot: strings.TrimSpace(n.WorkspaceRoot),
-		RunningTurns:  0,
-		LastSeenAt:    n.LastSeenAt,
-		CreatedAt:     &created,
+		ID:             n.ID,
+		Name:           n.Name,
+		IsLocal:        false,
+		Online:         false,
+		OS:             n.OS,
+		Arch:           n.Arch,
+		Hostname:       n.Hostname,
+		Engines:        []domain.EngineStatus{},
+		AllowedEngines: allowed,
+		DefaultEngine:  n.DefaultEngine,
+		WorkspaceRoot:  strings.TrimSpace(n.WorkspaceRoot),
+		RunningTurns:   0,
+		LastSeenAt:     n.LastSeenAt,
+		CreatedAt:      &created,
 	}
 	if strings.TrimSpace(n.EnginesJSON) != "" {
 		var parsed []domain.EngineStatus
@@ -434,16 +450,22 @@ func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) 
 			info.Engines[i].ResolvedPath = ""
 		}
 	}
-	if info.DefaultEngine == "" {
-		for _, e := range info.Engines {
-			if e.Available {
-				info.DefaultEngine = e.Engine
-				break
+	if len(info.AllowedEngines) > 0 {
+		if info.DefaultEngine == "" || !containsStr(info.AllowedEngines, executor.NormalizeEngine(info.DefaultEngine)) {
+			info.DefaultEngine = info.AllowedEngines[0]
+		}
+	} else {
+		if info.DefaultEngine == "" {
+			for _, e := range info.Engines {
+				if e.Available {
+					info.DefaultEngine = e.Engine
+					break
+				}
 			}
 		}
-	}
-	if info.DefaultEngine == "" {
-		info.DefaultEngine = executor.EngineAgy
+		if info.DefaultEngine == "" {
+			info.DefaultEngine = executor.EngineAgy
+		}
 	}
 	return info
 }
@@ -490,9 +512,10 @@ func (r *Runtime) ResolveNodeAndEngine(ctx context.Context, t domain.Thread) (no
 	}
 	engine = strings.TrimSpace(t.Engine)
 	if nodeID == domain.LocalNodeID {
+		info := r.LocalNodeInfo(ctx, false)
 		nodeName = "本机"
 		if engine == "" {
-			engine = r.Config().CLI.Engine
+			engine = info.DefaultEngine
 		}
 		return nodeID, nodeName, executor.NormalizeEngine(engine)
 	}
@@ -1149,6 +1172,34 @@ func (r *Runtime) CreateSession(ctx context.Context, projectID, parentID, title,
 	})
 }
 
+// ValidateNodeEngine verifies that engine (when non-empty) is permitted by nodeID's
+// configured allowedEngines allowlist. An empty allowlist permits all valid engines.
+func (r *Runtime) ValidateNodeEngine(ctx context.Context, nodeID, engine string) error {
+	eng := strings.TrimSpace(engine)
+	if eng == "" {
+		return nil
+	}
+	norm := executor.NormalizeEngine(eng)
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		id = domain.LocalNodeID
+	}
+	var info domain.NodeInfo
+	if id == domain.LocalNodeID {
+		info = r.LocalNodeInfo(ctx, false)
+	} else {
+		n, err := r.store.GetNode(ctx, id)
+		if err != nil {
+			return fmt.Errorf("未找到执行节点「%s」", id)
+		}
+		info = r.MergeRemoteNodeInfo(n, false)
+	}
+	if len(info.AllowedEngines) > 0 && !containsStr(info.AllowedEngines, norm) {
+		return fmt.Errorf("节点「%s」已限制仅允许使用：%s，不能选择 %s", info.Name, strings.Join(info.AllowedEngines, " / "), norm)
+	}
+	return nil
+}
+
 // CreateSessionWithOptions opens a new work/readonly/verify session targeted at a
 // specific node and engine, then queues its first turn.
 func (r *Runtime) CreateSessionWithOptions(ctx context.Context, opts CreateSessionOptions) (domain.Thread, error) {
@@ -1175,6 +1226,9 @@ func (r *Runtime) CreateSessionWithOptions(ctx context.Context, opts CreateSessi
 		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
 		default:
 			return domain.Thread{}, fmt.Errorf("不支持的执行引擎：%s", opts.Engine)
+		}
+		if err := r.ValidateNodeEngine(ctx, nodeID, engine); err != nil {
+			return domain.Thread{}, err
 		}
 	}
 	th, err := r.store.CreateThreadWithTarget(ctx, project.ID, domain.ThreadSession, opts.ParentID, opts.Title, mode, nodeID, engine, strings.TrimSpace(opts.Model))

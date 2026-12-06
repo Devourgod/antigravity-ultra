@@ -373,34 +373,36 @@ type EngineStatus struct {
 
 // Node is a registered remote worker machine stored in SQLite.
 type Node struct {
-	ID            string     `json:"id"`
-	Name          string     `json:"name"`
-	OS            string     `json:"os"`
-	Arch          string     `json:"arch"`
-	Hostname      string     `json:"hostname,omitempty"`
-	EnginesJSON   string     `json:"-"`
-	DefaultEngine string     `json:"defaultEngine"`
-	WorkspaceRoot string     `json:"workspaceRoot,omitempty"`
-	LastSeenAt    *time.Time `json:"lastSeenAt,omitempty"`
-	CreatedAt     time.Time  `json:"createdAt"`
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	OS                 string     `json:"os"`
+	Arch               string     `json:"arch"`
+	Hostname           string     `json:"hostname,omitempty"`
+	EnginesJSON        string     `json:"-"`
+	AllowedEnginesJSON string     `json:"-"`
+	DefaultEngine      string     `json:"defaultEngine"`
+	WorkspaceRoot      string     `json:"workspaceRoot,omitempty"`
+	LastSeenAt         *time.Time `json:"lastSeenAt,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
 }
 
 // NodeInfo is the merged API view combining DB metadata, live NodeHub online state,
 // and the built-in virtual "local" Hub node.
 type NodeInfo struct {
-	ID            string         `json:"id"`
-	Name          string         `json:"name"`
-	IsLocal       bool           `json:"isLocal"`
-	Online        bool           `json:"online"`
-	OS            string         `json:"os"`
-	Arch          string         `json:"arch"`
-	Hostname      string         `json:"hostname,omitempty"`
-	Engines       []EngineStatus `json:"engines"`
+	ID              string         `json:"id"`
+	Name            string         `json:"name"`
+	IsLocal         bool           `json:"isLocal"`
+	Online          bool           `json:"online"`
+	OS              string         `json:"os"`
+	Arch            string         `json:"arch"`
+	Hostname        string         `json:"hostname,omitempty"`
+	Engines         []EngineStatus `json:"engines"`
+	AllowedEngines  []string       `json:"allowedEngines,omitempty"`
 	DefaultEngine   string         `json:"defaultEngine"`
 	WorkspaceRoot   string         `json:"workspaceRoot,omitempty"`
 	BinarySHA256    string         `json:"binarySha256,omitempty"`
 	UpdateAvailable bool           `json:"updateAvailable,omitempty"`
 	RunningTurns    int            `json:"runningTurns"`
-	LastSeenAt    *time.Time     `json:"lastSeenAt,omitempty"`
-	CreatedAt     *time.Time     `json:"createdAt,omitempty"`
+	LastSeenAt      *time.Time     `json:"lastSeenAt,omitempty"`
+	CreatedAt       *time.Time     `json:"createdAt,omitempty"`
 }

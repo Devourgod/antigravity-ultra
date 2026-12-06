@@ -834,6 +834,9 @@ func (r *Runtime) buildNodesSummary(ctx context.Context, project domain.Project)
 		}
 		var engParts []string
 		for _, e := range n.Engines {
+			if len(n.AllowedEngines) > 0 && !containsStr(n.AllowedEngines, e.Engine) {
+				continue
+			}
 			mark := "✗"
 			if e.Available {
 				mark = "✓"
@@ -842,10 +845,17 @@ func (r *Runtime) buildNodesSummary(ctx context.Context, project domain.Project)
 		}
 		engText := strings.Join(engParts, ", ")
 		if engText == "" {
-			engText = "未探测"
+			if len(n.AllowedEngines) > 0 {
+				engText = strings.Join(n.AllowedEngines, ", ")
+			} else {
+				engText = "未探测"
+			}
 		}
 		fmt.Fprintf(&b, "- [%s] %s (%s, %s/%s) | 默认引擎:%s | 引擎:%s",
 			n.ID, n.Name, state, firstNonEmpty(n.OS, "?"), firstNonEmpty(n.Arch, "?"), n.DefaultEngine, engText)
+		if len(n.AllowedEngines) > 0 {
+			fmt.Fprintf(&b, " | 仅允许CLI:%s", strings.Join(n.AllowedEngines, "/"))
+		}
 		if !n.IsLocal && strings.TrimSpace(n.WorkspaceRoot) != "" {
 			fmt.Fprintf(&b, " | 默认总目录:%s", strings.TrimSpace(n.WorkspaceRoot))
 		}

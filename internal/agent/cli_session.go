@@ -628,6 +628,9 @@ func (s *turnSegmentBuffer) BuildResult(usageIn, usageOut int) acpTurnResult {
 
 func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn domain.Turn, project domain.Project, dir string, autoCreateDir bool, nodeID, nodeName, effectiveEngine string, run *activeSessionRun, interrupted bool, recovered bool) (acpTurnResult, error) {
 	cfg := r.Config()
+	if err := r.ValidateNodeEngine(ctx, nodeID, effectiveEngine); err != nil {
+		return acpTurnResult{}, err
+	}
 	isRemote := nodeID != domain.LocalNodeID
 	if isRemote {
 		if strings.TrimSpace(dir) == "" {
