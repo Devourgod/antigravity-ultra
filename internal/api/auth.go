@@ -22,9 +22,11 @@ type Principal struct {
 	UserID      string `json:"id,omitempty"`
 	Username    string `json:"username,omitempty"`
 	DisplayName string `json:"displayName,omitempty"`
-	Role        string `json:"role"` // admin | user
+	Role        string `json:"role"` // admin | user | node
 	IsAdmin     bool   `json:"isAdmin"`
-	AuthKind    string `json:"authKind"` // session | token | local
+	AuthKind    string `json:"authKind"` // session | token | local | node
+	NodeID      string `json:"nodeId,omitempty"`
+	NodeName    string `json:"nodeName,omitempty"`
 }
 
 type loginRateLimiter struct {
@@ -246,6 +248,81 @@ func extractLegacyToken(r *http.Request) string {
 	return ""
 }
 
+func extractNodeToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.Header.Get("X-AGU-Node-Token")); t != "" {
+		return t
+	}
+	if r.URL.Path == "/api/nodes/ws" {
+		if t := strings.TrimSpace(r.URL.Query().Get("node_token")); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// isNodeAllowedEndpoint enforces a strict least-privilege allowlist for remote node tokens.
+// Node principals MUST NOT access /api/admin/*, /api/settings*, /api/nodes CRUD, /api/auth/*, etc.
+func isNodeAllowedEndpoint(method, rawPath string) bool {
+	if strings.Contains(rawPath, "..") {
+		return false
+	}
+	// 1. Reverse WebSocket endpoint
+	if rawPath == "/api/nodes/ws" {
+		return method == http.MethodGet
+	}
+	// Explicitly block all other /api/nodes*, /api/admin*, /api/settings*, /api/auth*
+	if strings.HasPrefix(rawPath, "/api/admin") ||
+		strings.HasPrefix(rawPath, "/api/settings") ||
+		strings.HasPrefix(rawPath, "/api/nodes") ||
+		strings.HasPrefix(rawPath, "/api/auth") {
+		return false
+	}
+	// 2. Upload download for remote attachment staging
+	if strings.HasPrefix(rawPath, "/api/uploads/") {
+		rest := strings.TrimPrefix(rawPath, "/api/uploads/")
+		return method == http.MethodGet && rest != "" && !strings.Contains(rest, "/")
+	}
+	// 3. Project list (read-only for MCP)
+	if rawPath == "/api/projects" {
+		return method == http.MethodGet
+	}
+	// 4. Thread MCP endpoints (/api/threads/{id}*)
+	if strings.HasPrefix(rawPath, "/api/threads/") {
+		rest := strings.TrimPrefix(rawPath, "/api/threads/")
+		return rest != ""
+	}
+	// 5. Project-scoped MCP tool endpoints
+	if strings.HasPrefix(rawPath, "/api/projects/") {
+		rest := strings.TrimPrefix(rawPath, "/api/projects/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			return false
+		}
+		sub := rest[slash:]
+		switch {
+		case sub == "/search/memory" && method == http.MethodGet:
+			return true
+		case sub == "/search/history" && method == http.MethodGet:
+			return true
+		case sub == "/memories" && (method == http.MethodGet || method == http.MethodPost || method == http.MethodDelete):
+			return true
+		case sub == "/memories/body" && method == http.MethodGet:
+			return true
+		case sub == "/memories/stats" && method == http.MethodGet:
+			return true
+		case sub == "/memories/pin" && method == http.MethodPatch:
+			return true
+		case sub == "/threads" && (method == http.MethodGet || method == http.MethodPost):
+			return true
+		case sub == "/messages" && method == http.MethodPost:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "agu_session",
@@ -276,6 +353,24 @@ func (s *Server) resolvePrincipal(r *http.Request) (Principal, bool, bool) {
 		userCount = 0
 	}
 	hasUsers := userCount > 0
+
+	// 0. Remote node token (X-AGU-Node-Token header, or ?node_token= on /api/nodes/ws).
+	// Checked first so a node token never escalates to open localhost admin, and an invalid
+	// node token fails closed instead of falling through.
+	if nodeTok := extractNodeToken(r); nodeTok != "" {
+		if node, err := s.store.ResolveNodeByToken(r.Context(), nodeTok); err == nil {
+			return Principal{
+				Username:    "node:" + node.ID,
+				DisplayName: node.Name,
+				Role:        "node",
+				IsAdmin:     false,
+				AuthKind:    "node",
+				NodeID:      node.ID,
+				NodeName:    node.Name,
+			}, true, hasUsers
+		}
+		return Principal{}, false, hasUsers
+	}
 
 	// 1. Real user session cookie / Bearer token always takes precedence.
 	if sesTok := extractSessionToken(r); sesTok != "" {
@@ -401,6 +496,10 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 
 		p, ok, _ := s.resolvePrincipal(r)
 		if ok {
+			if p.AuthKind == "node" && !isNodeAllowedEndpoint(r.Method, path) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "节点令牌无权访问此接口"})
+				return
+			}
 			r = r.WithContext(context.WithValue(r.Context(), principalCtxKey{}, p))
 		}
 		if !isPublic && !ok {
@@ -427,6 +526,15 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 func (s *Server) projectRole(ctx context.Context, p Principal, projectID string) string {
 	if p.IsAdmin {
 		return domain.ProjectRoleAdmin
+	}
+	if p.AuthKind == "node" {
+		if projectID == "" {
+			return ""
+		}
+		if projectID == domain.StudioProjectID {
+			return domain.ProjectRoleViewer
+		}
+		return domain.ProjectRoleMember
 	}
 	if p.UserID == "" || projectID == "" {
 		return ""

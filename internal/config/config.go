@@ -9,7 +9,7 @@ import (
 )
 
 type Config struct {
-	Provider    string            `json:"provider"` // agy | gemini-cli | gemini | mock
+	Provider    string            `json:"provider"` // agy | claude | gemini-cli | gemini | mock
 	Gemini      GeminiConfig      `json:"gemini"`
 	CLI         CLIConfig         `json:"cli"`
 	Limits      LimitsConfig      `json:"limits"`
@@ -28,8 +28,6 @@ type PromptsConfig struct {
 	SessionWork       string `json:"sessionWork,omitempty"`
 	MemoryScribe      string `json:"memoryScribe,omitempty"`
 	MemoryCurator     string `json:"memoryCurator,omitempty"`
-	AutopilotBuild    string `json:"autopilotBuild,omitempty"`
-	AutopilotReview   string `json:"autopilotReview,omitempty"`
 }
 
 type GeminiConfig struct {
@@ -41,8 +39,8 @@ type GeminiConfig struct {
 }
 
 type CLIConfig struct {
-	// Engine chooses the local ACP coding agent: "agy" (Antigravity CLI) or "gemini-cli".
-	Engine string `json:"engine"` // agy | gemini-cli
+	// Engine chooses the local coding agent: "agy" (Antigravity CLI), "claude" (Claude Code CLI), or "gemini-cli".
+	Engine string `json:"engine"` // agy | claude | gemini-cli
 	// Binary overrides the executable path (optional; defaults from Engine).
 	Binary string `json:"binary,omitempty"`
 	// AuthMode applies to gemini-cli: "oauth" (subscription quota) or "apikey".
@@ -136,11 +134,13 @@ func Load(path string) (Config, error) {
 	cfg.Path = path
 	// Normalize legacy provider names or empty defaults cleanly.
 	switch cfg.Provider {
-	case "agy", "gemini-cli", "gemini", "mock":
+	case "agy", "claude", "gemini-cli", "gemini", "mock":
 	default:
 		cfg.Provider = "agy"
 	}
-	if cfg.CLI.Engine != "agy" && cfg.CLI.Engine != "gemini-cli" {
+	switch cfg.CLI.Engine {
+	case "agy", "claude", "gemini-cli":
+	default:
 		cfg.CLI.Engine = "agy"
 	}
 	if cfg.CLI.AuthMode != "oauth" && cfg.CLI.AuthMode != "apikey" {

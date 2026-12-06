@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   FileText,
+  FolderGit2,
   FolderKanban,
   Globe,
   Layers,
@@ -23,24 +25,32 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   Artifact,
-  Autopilot,
   DocInfo,
   Memory,
   MemoryChange,
   MemoryStats,
+  ModelOption,
+  NodeInfo,
   Project,
   ProjectWebPage,
   StudioOverview,
+  SystemStatus,
   Thread,
   ThreadPulse,
 } from '../types';
 import { api, plainSummary } from '../api';
 import { swrCache } from '../cache';
-import { AutopilotSection } from './AutopilotSection';
+import {
+  getEffectiveThreadTarget,
+  getModelsForTarget,
+  isProjectRootMapped,
+} from '../nodes';
+import { NodeTargetPicker, ThreadTargetBadge } from './NodeTargetPicker';
 
 export type RightWorkbenchTab = 'threads' | 'context';
 
@@ -50,8 +60,10 @@ interface RightWorkbenchPanelProps {
   pulse: Record<string, ThreadPulse>;
   artifacts: Artifact[];
   webPages?: ProjectWebPage[];
-  autopilots?: Autopilot[];
   studioOverview?: StudioOverview | null;
+  nodes?: NodeInfo[];
+  systemStatus?: SystemStatus;
+  models?: ModelOption[];
   activeThreadId: string | null;
   activeTab: RightWorkbenchTab;
   expanded: boolean;
@@ -62,6 +74,7 @@ interface RightWorkbenchPanelProps {
   onSelectProject?: (projectId: string) => void;
   onOpenStudioGlobalMemory?: () => void;
   onSelectThread: (threadId: string) => void;
+  onThreadCreated?: (thread: Thread) => void;
   onPrefetchThread?: (threadId: string) => void;
   onBackToList: () => void;
   onToggleExpand: () => void;
@@ -72,7 +85,8 @@ interface RightWorkbenchPanelProps {
   onOpenMemory: (path: string, edit?: boolean) => void;
   onOpenMemoryIndex: (memories: Memory[], indexPreview?: string) => void;
   onProjectSaved: (project: Project) => void;
-  onRefreshAutopilots?: () => void;
+  onOpenNodeSettings?: () => void;
+  onOpenProjectRoots?: () => void;
   onToast?: (msg: string) => void;
   sessionPane: React.ReactNode;
 }
@@ -115,8 +129,10 @@ export function RightWorkbenchPanel({
   pulse,
   artifacts,
   webPages = [],
-  autopilots = [],
   studioOverview,
+  nodes = [],
+  systemStatus,
+  models = [],
   activeThreadId,
   activeTab,
   expanded,
@@ -127,6 +143,7 @@ export function RightWorkbenchPanel({
   onSelectProject,
   onOpenStudioGlobalMemory,
   onSelectThread,
+  onThreadCreated,
   onPrefetchThread,
   onBackToList,
   onToggleExpand,
@@ -137,13 +154,67 @@ export function RightWorkbenchPanel({
   onOpenMemory,
   onOpenMemoryIndex,
   onProjectSaved,
-  onRefreshAutopilots,
+  onOpenNodeSettings,
+  onOpenProjectRoots,
   onToast,
   sessionPane,
 }: RightWorkbenchPanelProps) {
   const isStudio = project.kind === 'studio' || project.id === 'prj_studio_hq';
   const [query, setQuery] = useState('');
   const [showResolved, setShowResolved] = useState(false);
+
+  // Quick New Work Session form state (with Node + Engine + Model selector)
+  const [showNewSession, setShowNewSession] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newTask, setNewTask] = useState('');
+  const [newMode, setNewMode] = useState<'work' | 'readonly'>('work');
+  const [newNodeId, setNewNodeId] = useState('local');
+  const [newEngine, setNewEngine] = useState<string>(() => systemStatus?.cliEngine || 'agy');
+  const [newModel, setNewModel] = useState('');
+  const [creatingThread, setCreatingThread] = useState(false);
+
+  useEffect(() => {
+    setShowNewSession(false);
+  }, [project.id]);
+
+  const newTarget = useMemo(
+    () => getEffectiveThreadTarget({ nodeId: newNodeId, engine: newEngine }, nodes, systemStatus),
+    [newNodeId, newEngine, nodes, systemStatus],
+  );
+  const newTargetModels = useMemo(
+    () => getModelsForTarget(nodes, newTarget.nodeId, newTarget.engine, models, systemStatus),
+    [nodes, newTarget.nodeId, newTarget.engine, models, systemStatus],
+  );
+  const newTargetOffline = newTarget.isRemote && !newTarget.online;
+  const newTargetUnmapped =
+    newTarget.isRemote && !isStudio && !isProjectRootMapped(project, newTarget.nodeId);
+
+  const handleCreateSession = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const taskText = newTask.trim();
+    if (!taskText || creatingThread || readOnly) return;
+    setCreatingThread(true);
+    try {
+      const created = await api.createThread(project.id, {
+        title: newTitle.trim() || undefined,
+        task: taskText,
+        mode: newMode,
+        nodeId: newTarget.nodeId,
+        engine: newTarget.engine,
+        model: newModel || undefined,
+      });
+      setNewTitle('');
+      setNewTask('');
+      setNewModel('');
+      setShowNewSession(false);
+      onToast?.(`已在 ${newTarget.nodeName} · ${newTarget.engine} 启动会话「${created.title}」`);
+      onThreadCreated?.(created);
+    } catch (ex) {
+      onToast?.(ex instanceof Error ? ex.message : '创建工作会话失败');
+    } finally {
+      setCreatingThread(false);
+    }
+  };
 
   // Collapsible section toggles for 讨论串 overview
   const [openBoard, setOpenBoard] = useState(true);
@@ -457,10 +528,16 @@ export function RightWorkbenchPanel({
           )}
         </span>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <span className="text-[13px] font-medium text-[#e6eaf0] group-hover:text-[#7aa7f7] transition-colors truncate flex-1">
               {t.title}
             </span>
+            <ThreadTargetBadge
+              thread={t}
+              nodes={nodes}
+              systemStatus={systemStatus}
+              project={project}
+            />
             <span className="text-[11px] text-[#8b95a6] shrink-0 tabular-nums">
               {formatShortDate(t.updatedAt || t.createdAt)}
             </span>
@@ -587,20 +664,160 @@ export function RightWorkbenchPanel({
             >
               已解决
             </button>
+            {!readOnly && !isStudio && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (!showNewSession) {
+                    setNewEngine(systemStatus?.cliEngine || 'agy');
+                  }
+                  setShowNewSession((v) => !v);
+                }}
+                title="指定节点、引擎与模型直接新建工作会话"
+                className={`h-[32px] px-2.5 rounded-[8px] text-[11.5px] font-medium border inline-flex items-center gap-1 transition-colors shrink-0 cursor-pointer ${
+                  showNewSession
+                    ? 'bg-[#7aa7f7]/18 border-[#7aa7f7]/55 text-[#eef3fa]'
+                    : 'bg-[#171c23] border-[#232a34] hover:border-[#7aa7f7]/50 text-[#e6eaf0]'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5 text-[#7aa7f7]" />
+                <span>新建</span>
+              </button>
+            )}
           </div>
 
-          {/* 通宵值守 (Autopilot) */}
-          <AutopilotSection
-            project={project}
-            isStudio={isStudio}
-            autopilots={autopilots}
-            studioProjects={studioOverview?.projects || []}
-            readOnly={readOnly}
-            onSelectProject={onSelectProject}
-            onSelectThread={onSelectThread}
-            onChanged={() => onRefreshAutopilots?.()}
-            onToast={onToast}
-          />
+          {/* Quick New Work Session card with Node + Engine + Model selector */}
+          {showNewSession && !readOnly && !isStudio && (
+            <form
+              onSubmit={(e) => void handleCreateSession(e)}
+              className="rounded-[11px] border border-[#2f3a48] bg-[#12161c] p-3 space-y-2.5 shadow-lg"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-[#e6eaf0]">新建工作会话</span>
+                <button
+                  type="button"
+                  onClick={() => setShowNewSession(false)}
+                  className="w-5 h-5 rounded flex items-center justify-center text-[#8b95a6] hover:text-[#e6eaf0] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <NodeTargetPicker
+                  nodeId={newTarget.nodeId}
+                  engine={newTarget.engine}
+                  nodes={nodes}
+                  systemStatus={systemStatus}
+                  project={project}
+                  compact
+                  onChange={({ nodeId, engine }) => {
+                    setNewNodeId(nodeId);
+                    setNewEngine(engine);
+                    setNewModel('');
+                  }}
+                  onManageNodes={isAdmin ? onOpenNodeSettings : undefined}
+                />
+                <select
+                  value={newModel}
+                  onChange={(e) => setNewModel(e.target.value)}
+                  title="选择模型（留空使用引擎默认）"
+                  className="h-[26px] max-w-[175px] px-2 rounded-[7px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 text-[11px] font-mono text-[#cfd6e2] outline-none truncate"
+                >
+                  <option value="">默认模型</option>
+                  {newTargetModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="ml-auto inline-flex items-center rounded-[6px] bg-[#0c0f13] border border-[#232a34] p-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => setNewMode('work')}
+                    className={`px-2 py-0.5 rounded-[5px] cursor-pointer ${
+                      newMode === 'work' ? 'bg-[#171c23] text-[#e6eaf0]' : 'text-[#8b95a6]'
+                    }`}
+                  >
+                    工作
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewMode('readonly')}
+                    className={`px-2 py-0.5 rounded-[5px] cursor-pointer ${
+                      newMode === 'readonly' ? 'bg-[#171c23] text-[#e6eaf0]' : 'text-[#8b95a6]'
+                    }`}
+                  >
+                    只读
+                  </button>
+                </div>
+              </div>
+
+              {newTargetOffline && (
+                <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-[7px] bg-[#ef7a7a]/10 border border-[#ef7a7a]/35 text-[11px] text-[#ef7a7a]">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>节点「{newTarget.nodeName}」当前离线，需先在该电脑运行 agu agent。</span>
+                </div>
+              )}
+              {!newTargetOffline && newTargetUnmapped && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[7px] bg-[#e2b04a]/10 border border-[#e2b04a]/35 text-[11px] text-[#e2b04a]">
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">节点「{newTarget.nodeName}」尚未配置本项目本地目录。</span>
+                  </span>
+                  {isAdmin && onOpenProjectRoots && (
+                    <button
+                      type="button"
+                      onClick={onOpenProjectRoots}
+                      className="shrink-0 underline hover:text-[#f7d484] cursor-pointer"
+                    >
+                      去配置
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <input
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="会话标题（选填，留空自动提取）"
+                className="w-full px-2.5 py-1.5 rounded-[7px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 text-[12px] text-[#e6eaf0] placeholder:text-[#7c8799] outline-none"
+              />
+              <textarea
+                required
+                rows={3}
+                value={newTask}
+                onChange={(e) => setNewTask(e.target.value)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleCreateSession();
+                  }
+                }}
+                placeholder={`描述要交给 ${newTarget.nodeName} · ${newTarget.engine} 执行的任务…`}
+                className="w-full px-2.5 py-2 rounded-[7px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 text-[12.5px] leading-[1.55] text-[#e6eaf0] placeholder:text-[#7c8799] outline-none resize-y"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] text-[#8b95a6]">Ctrl+Enter 快速启动</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowNewSession(false)}
+                    className="px-2.5 py-1 rounded-[6px] text-[11.5px] text-[#8b95a6] hover:text-[#e6eaf0] cursor-pointer"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingThread || !newTask.trim()}
+                    className="px-3 py-1 rounded-[6px] text-[11.5px] font-semibold bg-[#7aa7f7] hover:brightness-105 text-[#07101c] disabled:opacity-45 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {creatingThread && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>启动会话</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
 
           {/* Studio HQ live portfolio cards across all projects */}
           {isStudio && (studioOverview?.projects?.length || 0) > 0 && (

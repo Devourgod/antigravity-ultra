@@ -25,8 +25,8 @@ func (r *Runtime) coordinatorTools(isStudio bool) []providers.ToolSpec {
 	tools := []providers.ToolSpec{
 		spec("answer", "直接回复用户（1-3 句，自然、结论先行）。用于不需要查代码/改代码的简单问答、进度说明、记忆确认或纯闲聊。",
 			`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`),
-		spec("dispatch", "开启一个新的工作会话（仅当没有可复用的同职责/同主题未归档会话，或已有会话正忙需要并行时使用）。若用户一句话含多个互不依赖的独立事项，可同轮多次调用并行派发。若用户希望用原生 agy /goal（或 /boost、/teamwork、/swarm）彻底自主跑完，请在 brief 最开头保留或加上 `/goal `（或 `/boost `、`/teamwork `、`/swarm `）。",
-			`{"type":"object","properties":{"title":{"type":"string","description":"简洁的任务标题，不超过 24 字"},"brief":{"type":"string","description":"可选。若用户这句话本身独立完整，留空由系统原样转发；若承接了前几轮聊过的前提（如刚提到的某个 Skill、工具、对象、格式或约束）或同轮拆分多个任务，则保留用户原话并顺手补 1-2 句关键事实背景，确保新会话拿到就能直接上手。若需触发原生 /goal、/boost、/teamwork、/swarm 模式，请让 brief 严格以该斜杠命令开头。不要替会话拆 1/2/3 实现步骤或猜测代码路径"},"mode":{"type":"string","enum":["work","verify"],"description":"默认 work；仅独立验收用 verify"},"include_recent_images":{"type":"boolean","description":"若本轮用户未新传图，但本任务承接了上一轮用户发过的截图，设为 true；无关则不设"},"reply":{"type":"string","description":"像真人同事一样的 1-2 句自然回应"}},"required":["title"]}`),
+		spec("dispatch", "开启一个新的工作会话（仅当没有可复用的同职责/同主题未归档会话，或已有会话正忙需要并行时使用）。若用户一句话含多个互不依赖的独立事项，可同轮多次调用并行派发。若用户指定了某台机器/节点或某个引擎（agy / claude / gemini-cli），请填写 node_id 与 engine。若用户希望用原生 agy /goal（或 /boost、/teamwork、/swarm）彻底自主跑完，请在 brief 最开头保留或加上 `/goal `（或 `/boost `、`/teamwork `、`/swarm `）。",
+			`{"type":"object","properties":{"title":{"type":"string","description":"简洁的任务标题，不超过 24 字"},"brief":{"type":"string","description":"可选。若用户这句话本身独立完整，留空由系统原样转发；若承接了前几轮聊过的前提（如刚提到的某个 Skill、工具、对象、格式或约束）或同轮拆分多个任务，则保留用户原话并顺手补 1-2 句关键事实背景，确保新会话拿到就能直接上手。若需触发原生 /goal、/boost、/teamwork、/swarm 模式，请让 brief 严格以该斜杠命令开头。不要替会话拆 1/2/3 实现步骤或猜测代码路径"},"mode":{"type":"string","enum":["work","verify"],"description":"默认 work；仅独立验收用 verify"},"node_id":{"type":"string","description":"可选：指定执行节点 ID（如 local 或 nd_xxx）或节点名称（如 测试机B），留空默认 local"},"engine":{"type":"string","enum":["agy","claude","gemini-cli"],"description":"可选：指定执行引擎（agy | claude | gemini-cli），留空使用该节点默认引擎"},"include_recent_images":{"type":"boolean","description":"若本轮用户未新传图，但本任务承接了上一轮用户发过的截图，设为 true；无关则不设"},"reply":{"type":"string","description":"像真人同事一样的 1-2 句自然回应"}},"required":["title"]}`),
 		spec("forward", "把周期性职责或同一主题/模块的后续迭代、追问、返工转交给已有未归档会话（即使它当前状态为 completed 也优先复用上下文）。若需在已有会话中触发原生 /goal、/boost、/swarm、/compact 等命令，请让 message 严格以该斜杠命令开头。",
 			`{"type":"object","properties":{"thread_id":{"type":"string"},"message":{"type":"string","description":"可选。若用户这句话本身独立完整，留空由系统原样转发；若承接了协调器里刚聊过的前提、指代或约束，保留原话并顺手补 1-2 句关键事实背景。不要替会话拆步骤或强加流程"},"include_recent_images":{"type":"boolean","description":"若本轮用户未新传图，但转交内容承接了上一轮用户发过的截图，设为 true"},"reply":{"type":"string","description":"1-2 句自然回应，务必包含目标会话的完整标题"}},"required":["thread_id"]}`),
 		spec("verify", "针对某个已完成的工作会话，开启一个全新、只读的独立验收会话跑全量测试并出具证据。",
@@ -41,12 +41,6 @@ func (r *Runtime) coordinatorTools(isStudio bool) []providers.ToolSpec {
 			`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
 		spec("search_history", "搜索项目历史消息（用户原话、报告）。",
 			`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
-		spec("start_autopilot", "为业务项目启动多小时「通宵值守（Autopilot）」持续研发+体验官反馈循环（研发会话全程保留不重置）。总控可同轮对多个项目分别调用以并行值守。",
-			`{"type":"object","properties":{"project_id":{"type":"string","description":"目标业务项目 ID（在工作室总控必填；在具体项目内可留空默认当前项目）"},"title":{"type":"string","description":"值守标题"},"goal":{"type":"string","description":"总目标、制作标准与核心体验要求"},"review_prompt":{"type":"string","description":"可选：本次任务专属体验审查关注点（优先于设置面板默认体验官提示词）"},"duration_hours":{"type":"number","description":"持续值守小时数，默认 10，最大 24"},"review_every":{"type":"integer","description":"每几轮由独立体验官试玩反馈，默认 1；设 0 为纯单会话模式"},"max_rounds":{"type":"integer","description":"最大轮次上限，默认 30"}},"required":["goal"]}`),
-		spec("list_autopilots", "查看当前运行中、已暂停或近期的通宵值守（Autopilot）任务进度。",
-			`{"type":"object","properties":{}}`),
-		spec("stop_autopilot", "停止指定的通宵值守任务。",
-			`{"type":"object","properties":{"autopilot_id":{"type":"string"}},"required":["autopilot_id"]}`),
 	}
 	if isStudio {
 		tools = append(tools,
@@ -54,8 +48,8 @@ func (r *Runtime) coordinatorTools(isStudio bool) []providers.ToolSpec {
 				`{"type":"object","properties":{}}`),
 			spec("create_project", "在 AGU 中注册一个新项目（如目录不存在可传 create_dir=true 自动创建目录）。",
 				`{"type":"object","properties":{"name":{"type":"string","description":"项目中文名"},"root":{"type":"string","description":"绝对目录路径，如 G:\\AI\\AGU\\project2"},"goal":{"type":"string"},"instructions":{"type":"string"},"create_dir":{"type":"boolean"},"inherit_global_memory":{"type":"boolean","description":"默认 true"}},"required":["name","root"]}`),
-			spec("dispatch_to_project", "直接把任务派发给某个目标项目执行（可新建会话，或传入 thread_id 转发到目标项目已有会话）。",
-				`{"type":"object","properties":{"project_id":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"},"thread_id":{"type":"string","description":"可选；若需转发到目标项目已有会话则填"},"mode":{"type":"string","enum":["work","verify","readonly"]},"reply":{"type":"string"}},"required":["project_id","brief"]}`),
+			spec("dispatch_to_project", "直接把任务派发给某个目标项目执行（可新建会话，或传入 thread_id 转发到目标项目已有会话；支持通过 node_id 与 engine 指定运行节点与引擎）。",
+				`{"type":"object","properties":{"project_id":{"type":"string"},"title":{"type":"string"},"brief":{"type":"string"},"thread_id":{"type":"string","description":"可选；若需转发到目标项目已有会话则填"},"mode":{"type":"string","enum":["work","verify","readonly"]},"node_id":{"type":"string","description":"可选：指定执行节点 ID（如 local 或 nd_xxx）或节点名称"},"engine":{"type":"string","enum":["agy","claude","gemini-cli"],"description":"可选：指定执行引擎"},"reply":{"type":"string"}},"required":["project_id","brief"]}`),
 			spec("read_project_memory", "读取指定项目的记忆索引（path 留空）或某条记忆全文。",
 				`{"type":"object","properties":{"project_id":{"type":"string"},"path":{"type":"string","description":"留空返回该项目 MEMORY.md 总索引；填入路径返回该记忆全文"}},"required":["project_id"]}`),
 			spec("promote_memory_to_global", "把指定项目里的一条记忆提炼/复制到工作室全局公共记忆库。",
@@ -166,7 +160,7 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 	// Deterministic fast-path: if the user explicitly started their message with a native
 	// Antigravity ACP slash command (e.g. /goal, /boost, /teamwork, /plan, /browser),
 	// dispatch verbatim to a work session immediately so the command reaches agy ACP at
-	// byte 0 without coordinator rewording or misrouting into Autopilot.
+	// byte 0 without coordinator rewording.
 	if cmd, args, ok := extractLeadingSlashCommand(lastUser); ok && isNativeACPSessionCommand(cmd) && strings.TrimSpace(args) != "" {
 		return r.dispatchNativeSlashSession(ctx, project, coord, cmd, args, lastUser, lastAttachments)
 	}
@@ -228,6 +222,8 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 					Title               string `json:"title"`
 					Brief               string `json:"brief"`
 					Mode                string `json:"mode"`
+					NodeID              string `json:"node_id"`
+					Engine              string `json:"engine"`
 					Isolated            bool   `json:"isolated"`
 					IncludeRecentImages bool   `json:"include_recent_images"`
 					Reply               string `json:"reply"`
@@ -252,10 +248,20 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 				if in.Mode == "" {
 					in.Mode = domain.ModeWork
 				}
-				// If dispatching multiple sessions in a single round, isolate subsequent write sessions automatically.
-				th, err := r.CreateSession(ctx, project.ID, "", in.Title, in.Brief, in.Mode, false, resolveAttachments(in.IncludeRecentImages))
+				th, err := r.CreateSessionWithOptions(ctx, CreateSessionOptions{
+					ProjectID:   project.ID,
+					Title:       in.Title,
+					Brief:       in.Brief,
+					Mode:        in.Mode,
+					Attachments: resolveAttachments(in.IncludeRecentImages),
+					NodeID:      in.NodeID,
+					Engine:      in.Engine,
+				})
 				if err != nil {
-					return err
+					toolResults = append(toolResults, providers.Message{
+						Role: "tool", ToolCallID: call.ID, ToolName: "dispatch", Content: "派发失败: " + err.Error(),
+					})
+					continue
 				}
 				reply := strings.TrimSpace(in.Reply)
 				if reply == "" {
@@ -529,6 +535,8 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 					Brief     string `json:"brief"`
 					ThreadID  string `json:"thread_id"`
 					Mode      string `json:"mode"`
+					NodeID    string `json:"node_id"`
+					Engine    string `json:"engine"`
 					Reply     string `json:"reply"`
 				}
 				_ = json.Unmarshal([]byte(call.Function.Arguments), &in)
@@ -570,16 +578,25 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 					if mode == "" {
 						mode = domain.ModeWork
 					}
-					th, err := r.CreateSession(ctx, targetProj.ID, "", title, brief, mode, false, "[]")
+					th, err := r.CreateSessionWithOptions(ctx, CreateSessionOptions{
+						ProjectID:   targetProj.ID,
+						Title:       title,
+						Brief:       brief,
+						Mode:        mode,
+						Attachments: "[]",
+						NodeID:      in.NodeID,
+						Engine:      in.Engine,
+					})
 					if err != nil {
 						toolResults = append(toolResults, providers.Message{
 							Role: "tool", ToolCallID: call.ID, ToolName: "dispatch_to_project", Content: "派发失败: " + err.Error(),
 						})
 						continue
 					}
+					_, nName, eng := r.ResolveNodeAndEngine(ctx, th)
 					toolResults = append(toolResults, providers.Message{
 						Role: "tool", ToolCallID: call.ID, ToolName: "dispatch_to_project",
-						Content: fmt.Sprintf("已在项目「%s」下新建并启动会话「%s」（%s）。", targetProj.Name, th.Title, th.ID),
+						Content: fmt.Sprintf("已在项目「%s」下新建并启动会话「%s」（%s，节点：%s · 引擎：%s）。", targetProj.Name, th.Title, th.ID, nName, eng),
 					})
 				}
 
@@ -648,118 +665,6 @@ func (r *Runtime) runCoordinator(ctx context.Context, projectID string) error {
 						Content: fmt.Sprintf("已提升到工作室全局公共记忆：global:%s（%s，常驻=%v）。", m.Path, m.Title, m.Pinned),
 					})
 				}
-
-			case "start_autopilot":
-				var in struct {
-					ProjectID     string  `json:"project_id"`
-					Title         string  `json:"title"`
-					Goal          string  `json:"goal"`
-					ReviewPrompt  string  `json:"review_prompt"`
-					DurationHours float64 `json:"duration_hours"`
-					ReviewEvery   *int    `json:"review_every"`
-					MaxRounds     int     `json:"max_rounds"`
-				}
-				_ = json.Unmarshal([]byte(call.Function.Arguments), &in)
-				targetID := strings.TrimSpace(in.ProjectID)
-				if targetID == "" {
-					targetID = project.ID
-				}
-				if !isStudio && targetID != project.ID {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "start_autopilot",
-						Content: "当前项目协调器只能为本项目启动通宵值守；跨项目值守请切到工作室总控。",
-					})
-					continue
-				}
-				durMins := int(in.DurationHours * 60)
-				if durMins <= 0 {
-					durMins = 600
-				}
-				revEvery := 1
-				if in.ReviewEvery != nil {
-					revEvery = *in.ReviewEvery
-				}
-				ap, err := r.StartAutopilot(ctx, storage.AutopilotInput{
-					ProjectID:       targetID,
-					Title:           in.Title,
-					Goal:            in.Goal,
-					ReviewPrompt:    in.ReviewPrompt,
-					DurationMinutes: durMins,
-					MaxRounds:       in.MaxRounds,
-					ReviewEvery:     revEvery,
-				})
-				if err != nil {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "start_autopilot",
-						Content: "启动通宵值守失败: " + err.Error(),
-					})
-					continue
-				}
-				toolResults = append(toolResults, providers.Message{
-					Role: "tool", ToolCallID: call.ID, ToolName: "start_autopilot",
-					Content: fmt.Sprintf("已启动通宵值守 %s（项目：%s，标题：%s，时长：%d 分钟，最多 %d 轮，每 %d 轮自动独立审查）。",
-						ap.ID, ap.ProjectName, ap.Title, ap.DurationMinutes, ap.MaxRounds, ap.ReviewEvery),
-				})
-
-			case "list_autopilots":
-				scopeID := project.ID
-				if isStudio {
-					scopeID = domain.StudioProjectID
-				}
-				list, err := r.store.ListAutopilots(ctx, scopeID)
-				if err != nil || len(list) == 0 {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "list_autopilots",
-						Content: "当前没有通宵值守任务。",
-					})
-					continue
-				}
-				var sb strings.Builder
-				for _, ap := range list {
-					rem := formatDurationCN(time.Until(ap.DeadlineAt))
-					if time.Until(ap.DeadlineAt) <= 0 {
-						rem = "已到期"
-					}
-					fmt.Fprintf(&sb, "- [%s] %s · 「%s」| 状态:%s | 阶段:%s | 轮次:%d/%d | 剩余:%s\n",
-						ap.ID, ap.ProjectName, ap.Title, ap.Status, ap.Phase, ap.CurrentRound, ap.MaxRounds, rem)
-				}
-				toolResults = append(toolResults, providers.Message{
-					Role: "tool", ToolCallID: call.ID, ToolName: "list_autopilots",
-					Content: sb.String(),
-				})
-
-			case "stop_autopilot":
-				var in struct {
-					AutopilotID string `json:"autopilot_id"`
-				}
-				_ = json.Unmarshal([]byte(call.Function.Arguments), &in)
-				ap, err := r.store.GetAutopilot(ctx, strings.TrimSpace(in.AutopilotID))
-				if err != nil {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "stop_autopilot",
-						Content: "未找到该值守任务: " + in.AutopilotID,
-					})
-					continue
-				}
-				if !isStudio && ap.ProjectID != project.ID {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "stop_autopilot",
-						Content: "无权停止其他项目的值守任务。",
-					})
-					continue
-				}
-				stopped, err := r.StopAutopilot(ctx, ap.ID)
-				if err != nil {
-					toolResults = append(toolResults, providers.Message{
-						Role: "tool", ToolCallID: call.ID, ToolName: "stop_autopilot",
-						Content: "停止失败: " + err.Error(),
-					})
-					continue
-				}
-				toolResults = append(toolResults, providers.Message{
-					Role: "tool", ToolCallID: call.ID, ToolName: "stop_autopilot",
-					Content: fmt.Sprintf("已停止通宵值守 %s「%s」（状态：%s）。", stopped.ID, stopped.Title, stopped.Status),
-				})
 
 			default:
 				toolResults = append(toolResults, providers.Message{
@@ -909,9 +814,56 @@ func (r *Runtime) coordinatorFallback(ctx context.Context, project domain.Projec
 	return nil
 }
 
+func (r *Runtime) buildNodesSummary(ctx context.Context, project domain.Project) string {
+	if r == nil || r.store == nil {
+		return ""
+	}
+	infos, err := r.ListNodeInfos(ctx, false)
+	if err != nil || len(infos) == 0 {
+		return ""
+	}
+	roots := project.NodeRoots
+	if len(roots) == 0 && project.ID != "" {
+		roots, _ = r.store.ProjectNodeRoots(ctx, project.ID)
+	}
+	var b strings.Builder
+	for _, n := range infos {
+		state := "离线"
+		if n.Online {
+			state = "在线"
+		}
+		var engParts []string
+		for _, e := range n.Engines {
+			mark := "✗"
+			if e.Available {
+				mark = "✓"
+			}
+			engParts = append(engParts, e.Engine+mark)
+		}
+		engText := strings.Join(engParts, ", ")
+		if engText == "" {
+			engText = "未探测"
+		}
+		fmt.Fprintf(&b, "- [%s] %s (%s, %s/%s) | 默认引擎:%s | 引擎:%s",
+			n.ID, n.Name, state, firstNonEmpty(n.OS, "?"), firstNonEmpty(n.Arch, "?"), n.DefaultEngine, engText)
+		if project.ID != "" && project.ID != domain.StudioProjectID {
+			if n.IsLocal {
+				fmt.Fprintf(&b, " | 项目目录:%s", project.Root)
+			} else if rp := strings.TrimSpace(roots[n.ID]); rp != "" {
+				fmt.Fprintf(&b, " | 项目目录:%s", rp)
+			} else {
+				b.WriteString(" | 项目目录:未配置映射")
+			}
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (r *Runtime) coordinatorSystem(project domain.Project, pulse, memory, docs, ledger, portfolio string) string {
 	var b strings.Builder
 	isStudio := project.ID == domain.StudioProjectID
+	nodesSummary := r.buildNodesSummary(context.Background(), project)
 	if isStudio {
 		b.WriteString("你是「工作室总控（Studio HQ）」的跨项目统筹管家。\n")
 		fmt.Fprintf(&b, "总控工作目录：%s\n", project.Root)
@@ -922,6 +874,9 @@ func (r *Runtime) coordinatorSystem(project domain.Project, pulse, memory, docs,
 			fmt.Fprintf(&b, "工作室全局指令：%s\n", clip(project.Instructions, 1600))
 		}
 		b.WriteString("\n" + DefaultStudioCoordinatorRules + "\n")
+		if nodesSummary != "" {
+			b.WriteString("\n可用执行节点与引擎：\n" + nodesSummary + "\n")
+		}
 		if portfolio != "" {
 			b.WriteString("\n全工作室项目态势（实时）：\n" + portfolio + "\n")
 		}
@@ -941,6 +896,9 @@ func (r *Runtime) coordinatorSystem(project domain.Project, pulse, memory, docs,
 		fmt.Fprintf(&b, "\n项目静态概览（%s）：\n%s\n", ovName, ovBody)
 	}
 	b.WriteString("\n" + resolvePrompt(r.Config().Prompts.Coordinator, DefaultCoordinatorRules) + "\n")
+	if nodesSummary != "" {
+		b.WriteString("\n可用执行节点与引擎：\n" + nodesSummary + "\n")
+	}
 	if _, err := os.Stat(filepath.Join(project.Root, "index.html")); err == nil {
 		fmt.Fprintf(&b, "\n项目网页预览入口：[项目预览页](/p/%s/index.html)\n", project.ID)
 	}
@@ -984,13 +942,12 @@ func (r *Runtime) buildStudioPortfolioSummary(ctx context.Context) string {
 		}
 		fmt.Fprintf(&b, "- [%s] %s | 目录:%s | 进行中:%d 待处理:%d 未归档:%d | 记忆:%d 继承全局:%s",
 			p.ID, p.Name, p.Root, running, waiting, len(threads), len(mems), inheritLabel)
-		if aps, _ := r.store.ListAutopilots(ctx, p.ID); len(aps) > 0 {
-			for _, ap := range aps {
-				if ap.Status == domain.AutopilotRunning || ap.Status == domain.AutopilotPaused {
-					fmt.Fprintf(&b, " | 值守:%s(%s %d/%d轮)", ap.Title, ap.Status, ap.CurrentRound, ap.MaxRounds)
-					break
-				}
+		if len(p.NodeRoots) > 0 {
+			var mapped []string
+			for nid, rp := range p.NodeRoots {
+				mapped = append(mapped, nid+"="+rp)
 			}
+			fmt.Fprintf(&b, " | 远程目录:%s", strings.Join(mapped, ","))
 		}
 		if latestTitle != "" {
 			fmt.Fprintf(&b, " | 最近会话:%s(%s)", clip(latestTitle, 24), latestStatus)
@@ -1230,10 +1187,15 @@ func (r *Runtime) buildPulseSummary(ctx context.Context, threads []domain.Thread
 			break
 		}
 		shown++
+		nodeTag := ""
+		if (t.NodeID != "" && t.NodeID != domain.LocalNodeID) || strings.TrimSpace(t.Engine) != "" {
+			_, nName, eng := r.ResolveNodeAndEngine(ctx, t)
+			nodeTag = fmt.Sprintf(" | 执行:%s·%s", nName, eng)
+		}
 		if shown > 8 {
 			// Compact one-line summary for older open threads so recurring-role sessions
 			// (e.g. release/merge/changelog) stay visible to the coordinator for reuse.
-			fmt.Fprintf(&b, "- [%s] %s | 状态:%s", t.ID, t.Title, t.Status)
+			fmt.Fprintf(&b, "- [%s] %s | 状态:%s%s", t.ID, t.Title, t.Status, nodeTag)
 			if msgs, _ := r.store.ListMessages(ctx, t.ID, 4); len(msgs) > 0 {
 				for i := len(msgs) - 1; i >= 0; i-- {
 					if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Body) != "" {
@@ -1245,7 +1207,7 @@ func (r *Runtime) buildPulseSummary(ctx context.Context, threads []domain.Thread
 			b.WriteByte('\n')
 			continue
 		}
-		fmt.Fprintf(&b, "- [%s] %s | 状态:%s", t.ID, t.Title, t.Status)
+		fmt.Fprintf(&b, "- [%s] %s | 状态:%s%s", t.ID, t.Title, t.Status, nodeTag)
 		if todos, _ := r.store.ListTodos(ctx, t.ID); len(todos) > 0 {
 			done := 0
 			active := ""

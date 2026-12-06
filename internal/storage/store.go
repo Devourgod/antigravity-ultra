@@ -205,37 +205,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureColumn(ctx, "projects", "inherit_global_memory", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS autopilots(
-		id TEXT PRIMARY KEY,
-		project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-		title TEXT NOT NULL,
-		goal TEXT NOT NULL,
-		status TEXT NOT NULL DEFAULT 'running',
-		phase TEXT NOT NULL DEFAULT 'build',
-		duration_minutes INTEGER NOT NULL DEFAULT 600,
-		deadline_at TEXT NOT NULL,
-		current_round INTEGER NOT NULL DEFAULT 0,
-		max_rounds INTEGER NOT NULL DEFAULT 30,
-		review_every INTEGER NOT NULL DEFAULT 1,
-		model TEXT NOT NULL DEFAULT '',
-		active_thread_id TEXT NOT NULL DEFAULT '',
-		last_review_notes TEXT NOT NULL DEFAULT '',
-		consecutive_errors INTEGER NOT NULL DEFAULT 0,
-		last_summary TEXT NOT NULL DEFAULT '',
-		created_at TEXT NOT NULL,
-		updated_at TEXT NOT NULL,
-		finished_at TEXT
-	)`)
-	if err != nil {
+	if err := s.ensureColumn(ctx, "threads", "node_id", "TEXT NOT NULL DEFAULT 'local'"); err != nil {
 		return err
 	}
-	if err := s.ensureColumn(ctx, "autopilots", "review_prompt", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := s.ensureColumn(ctx, "autopilots", "build_thread_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := s.ensureColumn(ctx, "autopilots", "review_thread_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+	if err := s.ensureColumn(ctx, "threads", "engine", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	return nil

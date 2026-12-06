@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"agu/internal/bus"
 	"agu/internal/config"
 	"agu/internal/domain"
+	"agu/internal/executor"
+	"agu/internal/nodes"
 	"agu/internal/providers"
 	"agu/internal/storage"
 )
@@ -30,8 +33,9 @@ type CoordinatorState struct {
 }
 
 type Runtime struct {
-	store *storage.Store
-	hub   *bus.Hub
+	store   *storage.Store
+	hub     *bus.Hub
+	nodeHub *nodes.Hub
 
 	cfgMu sync.RWMutex
 	cfg   config.Config
@@ -40,8 +44,6 @@ type Runtime struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wake   chan struct{}
-	apWake chan struct{}
-	apMu   sync.Mutex
 	wg     sync.WaitGroup
 
 	mu               sync.Mutex
@@ -61,7 +63,7 @@ type Runtime struct {
 
 func New(store *storage.Store, cfg config.Config, prov providers.Provider, hub *bus.Hub) *Runtime {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runtime{
+	r := &Runtime{
 		store:            store,
 		cfg:              cfg,
 		prov:             prov,
@@ -69,7 +71,6 @@ func New(store *storage.Store, cfg config.Config, prov providers.Provider, hub *
 		ctx:              ctx,
 		cancel:           cancel,
 		wake:             make(chan struct{}, 1),
-		apWake:           make(chan struct{}, 1),
 		running:          map[string]bool{},
 		followupPending:  map[string]bool{},
 		cancelPending:    map[string]bool{},
@@ -79,6 +80,85 @@ func New(store *storage.Store, cfg config.Config, prov providers.Provider, hub *
 		coordState:       map[string]CoordinatorState{},
 		activeRuns:       map[string]*activeSessionRun{},
 		lastConsolidate:  map[string]time.Time{},
+	}
+	r.nodeHub = nodes.NewHub(nodes.HubHooks{
+		OnNodeHello:      r.handleNodeHello,
+		OnNodeDisconnect: r.handleNodeDisconnect,
+	})
+	return r
+}
+
+func (r *Runtime) NodeHub() *nodes.Hub {
+	if r == nil {
+		return nil
+	}
+	return r.nodeHub
+}
+
+func (r *Runtime) handleNodeHello(info nodes.OnlineNodeInfo) {
+	enginesJSON := "[]"
+	if len(info.Engines) > 0 {
+		if b, err := json.Marshal(info.Engines); err == nil {
+			enginesJSON = string(b)
+		}
+	}
+	if err := r.store.UpdateNodeRuntime(r.ctx, info.NodeID, info.OS, info.Arch, info.Hostname, enginesJSON, info.DefaultEngine); err != nil {
+		log.Printf("persist node hello %s: %v", info.NodeID, err)
+	}
+	if len(info.ProjectRoots) > 0 {
+		projects, err := r.store.ListProjects(r.ctx)
+		if err == nil {
+			byID := make(map[string]string, len(projects)+1)
+			byName := make(map[string]string, len(projects)+1)
+			for _, p := range projects {
+				byID[p.ID] = p.ID
+				byName[strings.ToLower(strings.TrimSpace(p.Name))] = p.ID
+			}
+			if studio, serr := r.store.GetProject(r.ctx, domain.StudioProjectID); serr == nil {
+				byID[studio.ID] = studio.ID
+				byName[strings.ToLower(strings.TrimSpace(studio.Name))] = studio.ID
+			}
+			for rawKey, rawPath := range info.ProjectRoots {
+				key := strings.TrimSpace(rawKey)
+				rootPath := strings.TrimSpace(rawPath)
+				if key == "" || rootPath == "" {
+					continue
+				}
+				projID := byID[key]
+				if projID == "" {
+					projID = byName[strings.ToLower(key)]
+				}
+				if projID == "" {
+					continue
+				}
+				if err := r.store.SetProjectNodeRoot(r.ctx, projID, info.NodeID, rootPath); err != nil {
+					log.Printf("merge node root %s/%s: %v", info.NodeID, projID, err)
+				}
+			}
+		}
+	}
+	r.BroadcastNodeUpdated(r.ctx, info.NodeID)
+}
+
+func (r *Runtime) handleNodeDisconnect(nodeID string) {
+	_ = r.store.TouchNodeLastSeen(r.ctx, nodeID)
+	r.BroadcastNodeUpdated(r.ctx, nodeID)
+}
+
+// BroadcastNodeUpdated pushes an ephemeral node.updated SSE notification across
+// Studio HQ and all active projects so any open workbench tab refreshes node status.
+func (r *Runtime) BroadcastNodeUpdated(ctx context.Context, nodeID string) {
+	if r == nil || r.hub == nil {
+		return
+	}
+	payload := map[string]string{"nodeId": nodeID}
+	r.publishEphemeral(domain.StudioProjectID, "", "", "node.updated", payload)
+	if r.store != nil {
+		if projects, err := r.store.ListProjects(ctx); err == nil {
+			for _, p := range projects {
+				r.publishEphemeral(p.ID, "", "", "node.updated", payload)
+			}
+		}
 	}
 }
 
@@ -133,6 +213,15 @@ func (r *Runtime) UpdateConfig(cfg config.Config) error {
 			return err
 		}
 		nextProv = providers.NewAgy(bin, cfg.Gemini.CoordinatorModel)
+	case "claude":
+		bin := ""
+		if cfg.CLI.Engine == "claude" {
+			bin = cfg.CLI.Binary
+		}
+		if _, err := providers.ResolveClaudeBinary(bin); err != nil {
+			return err
+		}
+		nextProv = providers.NewClaudeCLI(bin, cfg.Gemini.CoordinatorModel)
 	case "gemini":
 		if cfg.APIKey() == "" {
 			return fmt.Errorf("切换到 Gemini Go SDK 模式需要先填写 GEMINI_API_KEY")
@@ -161,22 +250,25 @@ func (r *Runtime) UpdateConfig(cfg config.Config) error {
 }
 
 type SystemStatus struct {
-	Provider         string `json:"provider"`
-	CLIEngine        string `json:"cliEngine"`
-	AgyAvailable     bool   `json:"agyAvailable"`
-	AgyResolvedPath  string `json:"agyResolvedPath,omitempty"`
-	APIKeyConfigured bool   `json:"apiKeyConfigured"`
-	OAuthConfigured  bool   `json:"oauthConfigured"`
-	CLIAuthMode      string `json:"cliAuthMode"`
-	CoordinatorModel string `json:"coordinatorModel"`
-	CuratorModel     string `json:"curatorModel"`
-	CLIBinary        string `json:"cliBinary"`
-	CLIAvailable     bool   `json:"cliAvailable"`
-	CLIResolvedPath  string `json:"cliResolvedPath,omitempty"`
-	CLIFallbackNpx    bool   `json:"cliFallbackNpx"`
-	CLIModel          string `json:"cliModel,omitempty"`
-	PermissionPolicy  string `json:"permissionPolicy"`
-	ShowActivityTrace bool   `json:"showActivityTrace"`
+	Provider           string                  `json:"provider"`
+	CLIEngine          string                  `json:"cliEngine"`
+	AgyAvailable       bool                    `json:"agyAvailable"`
+	AgyResolvedPath    string                  `json:"agyResolvedPath,omitempty"`
+	ClaudeAvailable    bool                    `json:"claudeAvailable"`
+	ClaudeResolvedPath string                  `json:"claudeResolvedPath,omitempty"`
+	APIKeyConfigured   bool                    `json:"apiKeyConfigured"`
+	OAuthConfigured    bool                    `json:"oauthConfigured"`
+	CLIAuthMode        string                  `json:"cliAuthMode"`
+	CoordinatorModel   string                  `json:"coordinatorModel"`
+	CuratorModel       string                  `json:"curatorModel"`
+	CLIBinary          string                  `json:"cliBinary"`
+	CLIAvailable       bool                    `json:"cliAvailable"`
+	CLIResolvedPath    string                  `json:"cliResolvedPath,omitempty"`
+	CLIFallbackNpx     bool                    `json:"cliFallbackNpx"`
+	CLIModel           string                  `json:"cliModel,omitempty"`
+	PermissionPolicy   string                  `json:"permissionPolicy"`
+	ShowActivityTrace  bool                    `json:"showActivityTrace"`
+	Engines            []executor.EngineStatus `json:"engines,omitempty"`
 }
 
 func DetectGeminiOAuth() bool {
@@ -195,30 +287,258 @@ func DetectGeminiOAuth() bool {
 	return false
 }
 
+// LocalEngines detects installed coding CLI engines on the Hub host using fast
+// binary resolution paired with Runtime's non-blocking SWR model cache.
+func (r *Runtime) LocalEngines(ctx context.Context) []executor.EngineStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfg := r.Config()
+	var agyBin, claudeBin, geminiBin string
+	switch cfg.CLI.Engine {
+	case executor.EngineAgy:
+		agyBin = cfg.CLI.Binary
+	case executor.EngineClaude:
+		claudeBin = cfg.CLI.Binary
+	case executor.EngineGeminiCLI:
+		geminiBin = cfg.CLI.Binary
+	}
+	// Avoid blocking HTTP status/node polling on slow `agy models` subprocesses;
+	// Runtime's SWR cache fills live agy models in the background.
+	probeCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	engines := executor.DetectEngines(probeCtx, agyBin, claudeBin, geminiBin)
+	for i := range engines {
+		if engines[i].Engine == executor.EngineAgy && engines[i].Available {
+			engines[i].Models = r.ListModels(ctx)
+		}
+	}
+	return engines
+}
+
+func toDomainEngines(in []executor.EngineStatus, includeResolvedPaths bool) []domain.EngineStatus {
+	out := make([]domain.EngineStatus, 0, len(in))
+	for _, e := range in {
+		de := domain.EngineStatus{
+			Engine:      e.Engine,
+			Available:   e.Available,
+			Binary:      e.Binary,
+			FallbackNpx: e.FallbackNpx,
+		}
+		if includeResolvedPaths {
+			de.ResolvedPath = e.ResolvedPath
+		}
+		if len(e.Models) > 0 {
+			de.Models = make([]domain.ModelOption, len(e.Models))
+			for j, m := range e.Models {
+				de.Models[j] = domain.ModelOption{ID: m.ID, Name: m.Name}
+			}
+		}
+		out = append(out, de)
+	}
+	return out
+}
+
+func (r *Runtime) LocalRunningTurns() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, run := range r.activeRuns {
+		if run != nil && (run.nodeID == "" || run.nodeID == domain.LocalNodeID) {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *Runtime) LocalNodeInfo(ctx context.Context, includeResolvedPaths bool) domain.NodeInfo {
+	cfg := r.Config()
+	hostname, _ := os.Hostname()
+	defEngine := cfg.CLI.Engine
+	if defEngine == "" {
+		defEngine = executor.EngineAgy
+	}
+	return domain.NodeInfo{
+		ID:            domain.LocalNodeID,
+		Name:          "本机",
+		IsLocal:       true,
+		Online:        true,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		Hostname:      hostname,
+		Engines:       toDomainEngines(r.LocalEngines(ctx), includeResolvedPaths),
+		DefaultEngine: defEngine,
+		RunningTurns:  r.LocalRunningTurns(),
+	}
+}
+
+func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) domain.NodeInfo {
+	created := n.CreatedAt
+	info := domain.NodeInfo{
+		ID:            n.ID,
+		Name:          n.Name,
+		IsLocal:       false,
+		Online:        false,
+		OS:            n.OS,
+		Arch:          n.Arch,
+		Hostname:      n.Hostname,
+		Engines:       []domain.EngineStatus{},
+		DefaultEngine: n.DefaultEngine,
+		RunningTurns:  0,
+		LastSeenAt:    n.LastSeenAt,
+		CreatedAt:     &created,
+	}
+	if strings.TrimSpace(n.EnginesJSON) != "" {
+		var parsed []domain.EngineStatus
+		if json.Unmarshal([]byte(n.EnginesJSON), &parsed) == nil && parsed != nil {
+			info.Engines = parsed
+		}
+	}
+	if r.nodeHub != nil {
+		if live, ok := r.nodeHub.GetOnline(n.ID); ok {
+			info.Online = true
+			if live.OS != "" {
+				info.OS = live.OS
+			}
+			if live.Arch != "" {
+				info.Arch = live.Arch
+			}
+			if live.Hostname != "" {
+				info.Hostname = live.Hostname
+			}
+			info.RunningTurns = live.RunningTurns
+			if !live.LastSeenAt.IsZero() {
+				ts := live.LastSeenAt
+				info.LastSeenAt = &ts
+			}
+			if len(live.Engines) > 0 {
+				info.Engines = toDomainEngines(live.Engines, includeResolvedPaths)
+			}
+			if info.DefaultEngine == "" && live.DefaultEngine != "" {
+				info.DefaultEngine = live.DefaultEngine
+			}
+		}
+	}
+	if !includeResolvedPaths {
+		for i := range info.Engines {
+			info.Engines[i].ResolvedPath = ""
+		}
+	}
+	if info.DefaultEngine == "" {
+		for _, e := range info.Engines {
+			if e.Available {
+				info.DefaultEngine = e.Engine
+				break
+			}
+		}
+	}
+	if info.DefaultEngine == "" {
+		info.DefaultEngine = executor.EngineAgy
+	}
+	return info
+}
+
+// ListNodeInfos returns the built-in virtual "local" node first followed by all
+// registered remote nodes merged with live NodeHub connection state.
+func (r *Runtime) ListNodeInfos(ctx context.Context, includeResolvedPaths bool) ([]domain.NodeInfo, error) {
+	out := []domain.NodeInfo{r.LocalNodeInfo(ctx, includeResolvedPaths)}
+	dbNodes, err := r.store.ListNodes(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, n := range dbNodes {
+		out = append(out, r.MergeRemoteNodeInfo(n, includeResolvedPaths))
+	}
+	return out, nil
+}
+
+// ResolveNodeID maps a user/coordinator-provided node ID or display name to a canonical node ID.
+func (r *Runtime) ResolveNodeID(ctx context.Context, raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, domain.LocalNodeID) || s == "本机" || s == "本地" {
+		return domain.LocalNodeID, nil
+	}
+	if n, err := r.store.GetNode(ctx, s); err == nil {
+		return n.ID, nil
+	}
+	dbNodes, err := r.store.ListNodes(ctx)
+	if err == nil {
+		for _, n := range dbNodes {
+			if strings.EqualFold(strings.TrimSpace(n.Name), s) || strings.EqualFold(strings.TrimSpace(n.Hostname), s) {
+				return n.ID, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("未找到执行节点「%s」", s)
+}
+
+// ResolveNodeAndEngine returns the effective (nodeID, nodeName, engine) for a thread.
+func (r *Runtime) ResolveNodeAndEngine(ctx context.Context, t domain.Thread) (nodeID, nodeName, engine string) {
+	nodeID = strings.TrimSpace(t.NodeID)
+	if nodeID == "" {
+		nodeID = domain.LocalNodeID
+	}
+	engine = strings.TrimSpace(t.Engine)
+	if nodeID == domain.LocalNodeID {
+		nodeName = "本机"
+		if engine == "" {
+			engine = r.Config().CLI.Engine
+		}
+		return nodeID, nodeName, executor.NormalizeEngine(engine)
+	}
+	nodeName = nodeID
+	if n, err := r.store.GetNode(ctx, nodeID); err == nil {
+		info := r.MergeRemoteNodeInfo(n, false)
+		if info.Name != "" {
+			nodeName = info.Name
+		}
+		if engine == "" {
+			engine = info.DefaultEngine
+		}
+	} else if r.nodeHub != nil {
+		if live, ok := r.nodeHub.GetOnline(nodeID); ok {
+			if live.Name != "" {
+				nodeName = live.Name
+			}
+			if engine == "" {
+				engine = live.DefaultEngine
+			}
+		}
+	}
+	return nodeID, nodeName, executor.NormalizeEngine(engine)
+}
+
 func (r *Runtime) SystemStatus() SystemStatus {
 	cfg := r.Config()
 	prov := r.Provider()
+	engines := r.LocalEngines(context.Background())
 	st := SystemStatus{
-		Provider:         prov.Name(),
-		CLIEngine:        cfg.CLI.Engine,
-		APIKeyConfigured: cfg.APIKey() != "",
-		OAuthConfigured:  DetectGeminiOAuth(),
-		CLIAuthMode:      cfg.CLI.AuthMode,
-		CoordinatorModel: cfg.Gemini.CoordinatorModel,
-		CuratorModel:     cfg.Gemini.CuratorModel,
+		Provider:          prov.Name(),
+		CLIEngine:         cfg.CLI.Engine,
+		APIKeyConfigured:  cfg.APIKey() != "",
+		OAuthConfigured:   DetectGeminiOAuth(),
+		CLIAuthMode:       cfg.CLI.AuthMode,
+		CoordinatorModel:  cfg.Gemini.CoordinatorModel,
+		CuratorModel:      cfg.Gemini.CuratorModel,
 		CLIBinary:         cfg.CLI.Binary,
 		CLIModel:          cfg.CLI.Model,
 		PermissionPolicy:  cfg.CLI.PermissionPolicy,
 		ShowActivityTrace: cfg.CLI.ShowActivityTrace,
+		Engines:           engines,
 	}
-	if p, err := providers.ResolveAgyBinary(""); err == nil {
-		st.AgyAvailable = true
-		st.AgyResolvedPath = p
-	}
-	if p, _, viaNpx, err := providers.ResolveCLIBinary("gemini"); err == nil {
-		st.CLIAvailable = true
-		st.CLIResolvedPath = p
-		st.CLIFallbackNpx = viaNpx
+	for _, e := range engines {
+		switch e.Engine {
+		case executor.EngineAgy:
+			st.AgyAvailable = e.Available
+			st.AgyResolvedPath = e.ResolvedPath
+		case executor.EngineClaude:
+			st.ClaudeAvailable = e.Available
+			st.ClaudeResolvedPath = e.ResolvedPath
+		case executor.EngineGeminiCLI:
+			st.CLIAvailable = e.Available
+			st.CLIResolvedPath = e.ResolvedPath
+			st.CLIFallbackNpx = e.FallbackNpx
+		}
 	}
 	return st
 }
@@ -333,15 +653,15 @@ func (r *Runtime) Start() error {
 	}
 	r.wg.Add(1)
 	go r.jobLoop()
-	r.wg.Add(1)
-	go r.autopilotLoop()
 	r.Wake()
-	r.WakeAutopilot()
 	return nil
 }
 
 func (r *Runtime) Close() {
 	r.cancel()
+	if r.nodeHub != nil {
+		r.nodeHub.Close()
+	}
 	r.mu.Lock()
 	for _, run := range r.activeRuns {
 		if run.cancel != nil {
@@ -506,10 +826,6 @@ func (r *Runtime) handleSessionJob(job domain.Job) {
 		maxConcurrent = 8
 	}
 	effectiveLimit := maxConcurrent
-	if th, err := r.store.GetThread(r.ctx, threadID); err == nil && !isAutopilotThreadTitle(th.Title) {
-		// Interactive manual user sessions should never get blocked behind background Autopilot loops.
-		effectiveLimit = maxConcurrent + 4
-	}
 
 	r.mu.Lock()
 	if r.running[threadID] {
@@ -560,7 +876,6 @@ func (r *Runtime) handleSessionJob(job domain.Job) {
 		log.Printf("session %s: %v", threadID, err)
 		_ = r.store.FailJob(r.ctx, job.ID, err.Error())
 		r.Wake()
-		r.WakeAutopilot()
 		return
 	}
 	_ = r.store.CompleteJob(r.ctx, job.ID)
@@ -571,7 +886,6 @@ func (r *Runtime) handleSessionJob(job domain.Job) {
 		_ = r.store.EnqueueJob(r.ctx, job.ProjectID, "session", threadID, map[string]any{"interrupted": nextInterrupted}, 0)
 	}
 	r.Wake()
-	r.WakeAutopilot()
 }
 
 // SubmitUserMessage appends a user message to either the coordinator (threadID=="")
@@ -676,31 +990,75 @@ func (r *Runtime) submitMessageWithRefs(ctx context.Context, projectID, threadID
 	return msg, nil
 }
 
+// CreateSessionOptions specifies target node, engine, and model for a new session.
+type CreateSessionOptions struct {
+	ProjectID     string
+	ParentID      string
+	Title         string
+	Brief         string
+	Mode          string
+	ForceWorktree bool
+	Attachments   string
+	NodeID        string
+	Engine        string
+	Model         string
+}
+
 // CreateSession opens a new work/readonly/verify session and queues its first turn.
 func (r *Runtime) CreateSession(ctx context.Context, projectID, parentID, title, brief, mode string, forceWorktree bool, attachments string, modelOverride ...string) (domain.Thread, error) {
+	model := ""
+	if len(modelOverride) > 0 {
+		model = strings.TrimSpace(modelOverride[0])
+	}
+	return r.CreateSessionWithOptions(ctx, CreateSessionOptions{
+		ProjectID:     projectID,
+		ParentID:      parentID,
+		Title:         title,
+		Brief:         brief,
+		Mode:          mode,
+		ForceWorktree: forceWorktree,
+		Attachments:   attachments,
+		Model:         model,
+	})
+}
+
+// CreateSessionWithOptions opens a new work/readonly/verify session targeted at a
+// specific node and engine, then queues its first turn.
+func (r *Runtime) CreateSessionWithOptions(ctx context.Context, opts CreateSessionOptions) (domain.Thread, error) {
+	mode := opts.Mode
 	if mode == "" {
 		mode = domain.ModeWork
 	}
+	attachments := opts.Attachments
 	if attachments == "" {
 		attachments = "[]"
 	}
-	project, err := r.store.GetProject(ctx, projectID)
+	project, err := r.store.GetProject(ctx, opts.ProjectID)
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	th, err := r.store.CreateThread(ctx, project.ID, domain.ThreadSession, parentID, title, mode)
+	nodeID, err := r.ResolveNodeID(ctx, opts.NodeID)
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	if len(modelOverride) > 0 && strings.TrimSpace(modelOverride[0]) != "" {
-		_ = r.store.SetThreadModel(ctx, th.ID, strings.TrimSpace(modelOverride[0]))
-		th.Model = strings.TrimSpace(modelOverride[0])
+	engine := strings.TrimSpace(opts.Engine)
+	if engine != "" {
+		engine = executor.NormalizeEngine(engine)
+		switch engine {
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+		default:
+			return domain.Thread{}, fmt.Errorf("不支持的执行引擎：%s", opts.Engine)
+		}
+	}
+	th, err := r.store.CreateThreadWithTarget(ctx, project.ID, domain.ThreadSession, opts.ParentID, opts.Title, mode, nodeID, engine, strings.TrimSpace(opts.Model))
+	if err != nil {
+		return domain.Thread{}, err
 	}
 	r.emit(ctx, project.ID, th.ID, "", "thread.created", th)
 
 	msg, err := r.store.AddMessage(ctx, storage.MessageInput{
 		ProjectID: project.ID, ThreadID: th.ID, Role: "user", Kind: "chat",
-		Body: brief, Attachments: attachments,
+		Body: opts.Brief, Attachments: attachments,
 	})
 	if err != nil {
 		return th, err
@@ -711,8 +1069,8 @@ func (r *Runtime) CreateSession(ctx context.Context, projectID, parentID, title,
 	return th, nil
 }
 
-// SpawnVerify starts an independent read-only Gemini CLI verification session
-// targeting an existing session (and its worktree if present).
+// SpawnVerify starts an independent read-only verification session targeting an
+// existing session on the same node & engine.
 func (r *Runtime) SpawnVerify(ctx context.Context, targetThreadID, criteria string) (domain.Thread, error) {
 	target, err := r.store.GetThread(ctx, targetThreadID)
 	if err != nil {
@@ -732,7 +1090,17 @@ func (r *Runtime) SpawnVerify(ctx context.Context, targetThreadID, criteria stri
 		}
 	}
 	title := "验收：" + clip(target.Title, 18)
-	return r.CreateSession(ctx, target.ProjectID, target.ID, title, b.String(), domain.ModeVerify, false, "[]")
+	return r.CreateSessionWithOptions(ctx, CreateSessionOptions{
+		ProjectID:   target.ProjectID,
+		ParentID:    target.ID,
+		Title:       title,
+		Brief:       b.String(),
+		Mode:        domain.ModeVerify,
+		Attachments: "[]",
+		NodeID:      target.NodeID,
+		Engine:      target.Engine,
+		Model:       target.Model,
+	})
 }
 
 func (r *Runtime) Decide(ctx context.Context, threadID, decisionID, optionID string) error {
@@ -797,7 +1165,6 @@ func (r *Runtime) CancelThread(ctx context.Context, threadID string) error {
 		return err
 	}
 	r.publishEvent(ev)
-	r.WakeAutopilot()
 	return nil
 }
 
@@ -844,7 +1211,6 @@ func (r *Runtime) ResolveThread(ctx context.Context, threadID string) error {
 		return err
 	}
 	r.publishEvent(ev)
-	r.WakeAutopilot()
 	return nil
 }
 
@@ -854,16 +1220,12 @@ func (r *Runtime) ReopenThread(ctx context.Context, threadID string) error {
 		return err
 	}
 	r.publishEvent(ev)
-	r.WakeAutopilot()
 	return nil
 }
 
 // DeleteProject stops any in-flight sessions belonging to the project and removes its
 // workbench metadata (threads, messages, artifacts, memories, jobs) without touching files on disk.
 func (r *Runtime) DeleteProject(ctx context.Context, projectID string) error {
-	r.apMu.Lock()
-	defer r.apMu.Unlock()
-
 	if threads, err := r.store.ListThreads(ctx, projectID, true); err == nil {
 		for _, th := range threads {
 			r.mu.Lock()

@@ -34,6 +34,7 @@ const (
 	ProjectKindRegular = "project"
 	ProjectKindStudio  = "studio"
 	StudioProjectID    = "prj_studio_hq"
+	LocalNodeID        = "local"
 )
 
 // Active reports whether a thread still represents open / in-flight work.
@@ -46,17 +47,18 @@ func Active(status string) bool {
 }
 
 type Project struct {
-	ID                  string    `json:"id"`
-	Name                string    `json:"name"`
-	Root                string    `json:"root"`
-	Goal                string    `json:"goal"`
-	Instructions        string    `json:"instructions"`
-	Kind                string    `json:"kind,omitempty"`      // project | studio
-	InheritGlobalMemory bool      `json:"inheritGlobalMemory"` // whether regular project inherits Studio HQ global memories
-	LastSeq             int64     `json:"lastSeq"`
-	HomeNode            string    `json:"homeNode"`
-	MyRole              string    `json:"myRole,omitempty"` // admin | member | viewer
-	CreatedAt           time.Time `json:"createdAt"`
+	ID                  string            `json:"id"`
+	Name                string            `json:"name"`
+	Root                string            `json:"root"`
+	Goal                string            `json:"goal"`
+	Instructions        string            `json:"instructions"`
+	Kind                string            `json:"kind,omitempty"`      // project | studio
+	InheritGlobalMemory bool              `json:"inheritGlobalMemory"` // whether regular project inherits Studio HQ global memories
+	LastSeq             int64             `json:"lastSeq"`
+	HomeNode            string            `json:"homeNode"`
+	NodeRoots           map[string]string `json:"nodeRoots,omitempty"` // nodeId -> local directory path on that node
+	MyRole              string            `json:"myRole,omitempty"`    // admin | member | viewer
+	CreatedAt           time.Time         `json:"createdAt"`
 }
 
 type Thread struct {
@@ -71,6 +73,8 @@ type Thread struct {
 	ExecMode     string     `json:"execMode,omitempty"` // direct | worktree
 	WorkspaceRef string     `json:"workspaceRef,omitempty"`
 	CLISessionID string     `json:"-"`
+	NodeID       string     `json:"nodeId,omitempty"` // "local" or remote node id (nd_xxx)
+	Engine       string     `json:"engine,omitempty"` // "" (node default) | agy | claude | gemini-cli
 	Model        string     `json:"model,omitempty"`
 	CreatedAt    time.Time  `json:"createdAt"`
 	UpdatedAt    time.Time  `json:"updatedAt"`
@@ -353,43 +357,46 @@ type Invite struct {
 	CreatedAt time.Time            `json:"createdAt"`
 }
 
-const (
-	AutopilotRunning   = "running"
-	AutopilotPaused    = "paused"
-	AutopilotCompleted = "completed"
-	AutopilotStopped   = "stopped"
-	AutopilotFailed    = "failed"
-)
+type ModelOption struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
 
-const (
-	AutopilotPhaseBuild  = "build"
-	AutopilotPhaseReview = "review"
-)
+type EngineStatus struct {
+	Engine       string        `json:"engine"`
+	Available    bool          `json:"available"`
+	Binary       string        `json:"binary,omitempty"`
+	ResolvedPath string        `json:"resolvedPath,omitempty"`
+	FallbackNpx  bool          `json:"fallbackNpx,omitempty"`
+	Models       []ModelOption `json:"models,omitempty"`
+}
 
-// Autopilot represents a persistent multi-hour autonomous build → independent-review → optimize
-// loop for a project, driven by AGU's backend scheduler so sessions stay fresh and crash-proof.
-type Autopilot struct {
-	ID                string     `json:"id"`
-	ProjectID         string     `json:"projectId"`
-	ProjectName       string     `json:"projectName,omitempty"`
-	Title             string     `json:"title"`
-	Goal              string     `json:"goal"`
-	ReviewPrompt      string     `json:"reviewPrompt,omitempty"`
-	Status            string     `json:"status"` // running | paused | completed | stopped | failed
-	Phase             string     `json:"phase"`  // build | review
-	DurationMinutes   int        `json:"durationMinutes"`
-	DeadlineAt        time.Time  `json:"deadlineAt"`
-	CurrentRound      int        `json:"currentRound"`
-	MaxRounds         int        `json:"maxRounds"`
-	ReviewEvery       int        `json:"reviewEvery"`
-	Model             string     `json:"model,omitempty"`
-	ActiveThreadID    string     `json:"activeThreadId,omitempty"`
-	BuildThreadID     string     `json:"buildThreadId,omitempty"`
-	ReviewThreadID    string     `json:"reviewThreadId,omitempty"`
-	LastReviewNotes   string     `json:"lastReviewNotes,omitempty"`
-	ConsecutiveErrors int        `json:"consecutiveErrors"`
-	LastSummary       string     `json:"lastSummary,omitempty"`
-	CreatedAt         time.Time  `json:"createdAt"`
-	UpdatedAt         time.Time  `json:"updatedAt"`
-	FinishedAt        *time.Time `json:"finishedAt,omitempty"`
+// Node is a registered remote worker machine stored in SQLite.
+type Node struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	OS            string     `json:"os"`
+	Arch          string     `json:"arch"`
+	Hostname      string     `json:"hostname,omitempty"`
+	EnginesJSON   string     `json:"-"`
+	DefaultEngine string     `json:"defaultEngine"`
+	LastSeenAt    *time.Time `json:"lastSeenAt,omitempty"`
+	CreatedAt     time.Time  `json:"createdAt"`
+}
+
+// NodeInfo is the merged API view combining DB metadata, live NodeHub online state,
+// and the built-in virtual "local" Hub node.
+type NodeInfo struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	IsLocal       bool           `json:"isLocal"`
+	Online        bool           `json:"online"`
+	OS            string         `json:"os"`
+	Arch          string         `json:"arch"`
+	Hostname      string         `json:"hostname,omitempty"`
+	Engines       []EngineStatus `json:"engines"`
+	DefaultEngine string         `json:"defaultEngine"`
+	RunningTurns  int            `json:"runningTurns"`
+	LastSeenAt    *time.Time     `json:"lastSeenAt,omitempty"`
+	CreatedAt     *time.Time     `json:"createdAt,omitempty"`
 }

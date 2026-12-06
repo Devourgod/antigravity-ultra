@@ -5,11 +5,11 @@ import (
 	"testing"
 
 	"agu/internal/domain"
-	"agu/internal/storage"
 )
 
 func TestHasQueuedPendingJobAllowsFollowupWhileRunning(t *testing.T) {
-	_, st, p := newTestRuntime(t)
+	rt, st, p := newTestRuntime(t)
+	rt.Close() // stop background jobLoop so it cannot race with the manual LeaseJobs call below
 	ctx := context.Background()
 
 	if err := st.EnqueueJob(ctx, p.ID, "coordinator", p.ID, map[string]any{}, 0); err != nil {
@@ -81,33 +81,5 @@ func TestCuratorEmptyBodyMergeRefusesToDeleteSourceMemories(t *testing.T) {
 	}
 	if m, _, _ := st.MemoryByPath(ctx, p.ID, "modules/b.md"); m == nil {
 		t.Fatal("source memory b.md should not have been deprecated on failed merge")
-	}
-}
-
-func TestStartAutopilotRejectsConcurrentActiveLoopOnSameProject(t *testing.T) {
-	rt, _, p := newTestRuntime(t)
-	ctx := context.Background()
-
-	ap1, err := rt.StartAutopilot(ctx, storage.AutopilotInput{
-		ProjectID:       p.ID,
-		Title:           "Loop 1",
-		Goal:            "Polish UI",
-		DurationMinutes: 60,
-		MaxRounds:       5,
-	})
-	if err != nil {
-		t.Fatalf("first StartAutopilot failed: %v", err)
-	}
-	if _, err := rt.StartAutopilot(ctx, storage.AutopilotInput{
-		ProjectID:       p.ID,
-		Title:           "Loop 2",
-		Goal:            "Conflicting loop",
-		DurationMinutes: 60,
-		MaxRounds:       5,
-	}); err == nil {
-		t.Fatal("expected second concurrent autopilot on same project to be rejected")
-	}
-	if _, err := rt.StopAutopilot(ctx, ap1.ID); err != nil {
-		t.Fatalf("StopAutopilot failed: %v", err)
 	}
 }

@@ -1,10 +1,11 @@
-import { BookOpen, Compass, FolderKanban, Moon, Plus, Settings, Shield, Trash2, Users, Volume2, VolumeX, X } from 'lucide-react';
-import type { AuthStatus, Project, StudioOverview, SystemStatus } from '../types';
+import { BookOpen, Compass, FolderKanban, Plus, Server, Settings, Shield, Trash2, Users, Volume2, VolumeX, X } from 'lucide-react';
+import type { AuthStatus, NodeInfo, Project, StudioOverview, SystemStatus } from '../types';
 
 interface SidebarProps {
   projects: Project[];
   currentProject?: Project;
   studioOverview?: StudioOverview | null;
+  nodes?: NodeInfo[];
   connected: boolean;
   systemStatus?: SystemStatus;
   authStatus?: AuthStatus | null;
@@ -15,7 +16,7 @@ interface SidebarProps {
   onNewProject: () => void;
   onDeleteProject: (project: Project) => void;
   onOpenLibrary: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: 'engine' | 'nodes' | 'prompts' | 'general' | 'memory') => void;
   onOpenTeam: () => void;
   soundEnabled: boolean;
   onOpenSound: () => void;
@@ -26,6 +27,7 @@ export function Sidebar({
   projects,
   currentProject,
   studioOverview,
+  nodes = [],
   connected,
   systemStatus,
   authStatus,
@@ -49,11 +51,16 @@ export function Sidebar({
   const engineName =
     systemStatus?.provider === 'agy'
       ? 'Antigravity (agy)'
-      : systemStatus?.provider === 'gemini-cli'
-        ? 'Gemini CLI (OAuth)'
-        : systemStatus?.provider === 'gemini'
-          ? 'Gemini SDK'
-          : 'Mock 演示';
+      : systemStatus?.provider === 'claude'
+        ? 'Claude Code (claude)'
+        : systemStatus?.provider === 'gemini-cli'
+          ? 'Gemini CLI (OAuth)'
+          : systemStatus?.provider === 'gemini'
+            ? 'Gemini SDK'
+            : 'Mock 演示';
+  const remoteNodes = nodes.filter((n) => !n.isLocal && n.id !== 'local');
+  const onlineRemoteCount = remoteNodes.filter((n) => n.online).length;
+  const totalOnlineNodes = nodes.filter((n) => n.isLocal || n.online).length;
 
   const inner = (
     <aside className="relative w-[216px] h-full bg-[#12161c] border-r border-[#232a34] flex flex-col min-h-0 px-2.5 pt-4 pb-2.5 select-none">
@@ -88,7 +95,6 @@ export function Sidebar({
           const isStudioActive = currentProject?.id === studioId;
           const totalRunning = (studioOverview?.projects || []).reduce((acc, p) => acc + (p.runningCount || 0), 0);
           const totalWaiting = (studioOverview?.projects || []).reduce((acc, p) => acc + (p.waitingCount || 0), 0);
-          const runningAutopilots = (studioOverview?.autopilots || []).filter((a) => a.status === 'running').length;
           const gCount = studioOverview?.globalMemoryStats?.totalCount || 0;
           return (
             <button
@@ -112,20 +118,10 @@ export function Sidebar({
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] leading-tight truncate">工作室总控</div>
                 <div className="text-[10px] text-[#8b95a6] leading-tight mt-0.5 truncate">
-                  {runningAutopilots > 0
-                    ? `值守中 ${runningAutopilots}${gCount > 0 ? ` · 全局记忆 ${gCount}` : ''}`
-                    : `跨项目统筹${gCount > 0 ? ` · 全局记忆 ${gCount}` : ''}`}
+                  {`跨项目统筹${gCount > 0 ? ` · 全局记忆 ${gCount}` : ''}`}
                 </div>
               </div>
-              {runningAutopilots > 0 ? (
-                <span
-                  title={`${runningAutopilots} 个通宵值守运行中`}
-                  className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#7aa7f7]/15 text-[#7aa7f7] border border-[#7aa7f7]/35 tabular-nums shrink-0 inline-flex items-center gap-0.5"
-                >
-                  <Moon className="w-2.5 h-2.5" />
-                  <span>{runningAutopilots}</span>
-                </span>
-              ) : totalWaiting > 0 ? (
+              {totalWaiting > 0 ? (
                 <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#e2b04a]/15 text-[#e2b04a] border border-[#e2b04a]/35 tabular-nums shrink-0">
                   {totalWaiting}
                 </span>
@@ -203,13 +199,6 @@ export function Sidebar({
                     }`}
                   />
                   <span className="truncate flex-1">{p.name}</span>
-                  {(studioOverview?.autopilots || []).some(
-                    (a) => a.projectId === p.id && a.status === 'running',
-                  ) && (
-                    <span title="通宵值守运行中" className="shrink-0 text-[#7aa7f7]">
-                      <Moon className="w-3 h-3" />
-                    </span>
-                  )}
                   {p.myRole === 'viewer' && (
                     <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-[#0c0f13] border border-[#232a34] text-[#8b95a6] shrink-0">
                       只读
@@ -235,8 +224,43 @@ export function Sidebar({
         )}
       </div>
 
+      {/* Multi-Node status shortcut */}
+      {isAdmin && (
+        <div className="mt-2 pt-2 border-t border-[#232a34]">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSettings('nodes');
+              onCloseMobile();
+            }}
+            title="管理本机与远程执行节点"
+            className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[7px] text-left hover:bg-[#171c23] transition-colors cursor-pointer group"
+          >
+            <Server className="w-3.5 h-3.5 text-[#7aa7f7] shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[12px] text-[#cfd6e2] group-hover:text-[#e6eaf0] truncate leading-tight">
+                执行节点
+              </div>
+              <div className="text-[10px] text-[#8b95a6] truncate leading-tight mt-0.5">
+                {remoteNodes.length > 0
+                  ? `本机 + ${onlineRemoteCount}/${remoteNodes.length} 台远程在线`
+                  : '仅本机 · 可添加远程节点'}
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded-full bg-[#0c0f13] border border-[#232a34] text-[#98a2b3] tabular-nums shrink-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  remoteNodes.length > 0 && onlineRemoteCount === 0 ? 'bg-[#e2b04a]' : 'bg-[#58c08d]'
+                }`}
+              />
+              <span>{Math.max(1, totalOnlineNodes)}</span>
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Team & Account button */}
-      <div className="mt-2 pt-2 border-t border-[#232a34]">
+      <div className="mt-1.5 pt-1.5 border-t border-[#232a34]">
         <button
           type="button"
           onClick={() => {
@@ -296,10 +320,10 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => {
-                onOpenSettings();
+                onOpenSettings('engine');
                 onCloseMobile();
               }}
-              title="引擎、模型与项目设置"
+              title="引擎、节点、模型与项目设置"
               className="w-7 h-7 rounded-[6px] flex items-center justify-center text-[#8b95a6] hover:text-[#e6eaf0] hover:bg-[#171c23] cursor-pointer"
             >
               <Settings className="w-3.5 h-3.5" />

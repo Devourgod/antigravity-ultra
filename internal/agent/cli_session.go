@@ -17,7 +17,7 @@ import (
 	"agu/internal/acp"
 	"agu/internal/bus"
 	"agu/internal/domain"
-	"agu/internal/providers"
+	"agu/internal/executor"
 	"agu/internal/storage"
 )
 
@@ -166,6 +166,7 @@ type RunHealth struct {
 }
 
 type activeSessionRun struct {
+	nodeID                 string
 	cancel                 context.CancelFunc
 	watchdog               *activityWatchdog
 	procMu                 sync.Mutex
@@ -332,7 +333,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 		return false, false, err
 	}
 
-	if t.Mode == domain.ModeReadOnly && !isAutopilotReviewTitle(t.Title) {
+	if t.Mode == domain.ModeReadOnly {
 		if msgs, _ := r.store.ListMessages(ctx, t.ID, 6); len(msgs) > 1 {
 			for i := len(msgs) - 1; i >= 0; i-- {
 				if msgs[i].Role == "user" {
@@ -347,8 +348,14 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 		}
 	}
 
-	// Execute directly inside the project root so the AI handles native Git branches/PRs cleanly.
+	nodeID, nodeName, effectiveEngine := r.ResolveNodeAndEngine(ctx, t)
+
+	// Resolve working directory: local hub uses project.Root; remote nodes use project_node_roots.
 	dir := project.Root
+	if nodeID != domain.LocalNodeID {
+		rootPath, _, _ := r.store.ProjectNodeRoot(ctx, project.ID, nodeID)
+		dir = strings.TrimSpace(rootPath)
+	}
 	if t.ExecMode != "direct" || t.WorkspaceRef != "" {
 		_ = r.store.SetExecMode(ctx, t.ID, "direct")
 		_ = r.store.SetWorkspaceRef(ctx, t.ID, "")
@@ -361,21 +368,21 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 
 	cfg := r.Config()
 	desiredModel := strings.TrimSpace(t.Model)
-	if desiredModel == "" {
+	if desiredModel == "" && nodeID == domain.LocalNodeID && effectiveEngine == cfg.CLI.Engine {
 		desiredModel = strings.TrimSpace(cfg.CLI.Model)
 	}
 	modelLabel := desiredModel
 	if modelLabel == "" {
-		if cfg.CLI.Engine == "agy" {
-			modelLabel = "agy-default"
-		} else {
-			modelLabel = "gemini-cli"
-		}
+		modelLabel = effectiveEngine + "-default"
 	}
-	if cfg.Provider == "mock" {
+	if nodeID == domain.LocalNodeID && cfg.Provider == "mock" {
 		modelLabel = "mock-acp"
 	}
-	_ = r.store.SetThreadModel(ctx, t.ID, modelLabel)
+	if desiredModel != "" {
+		_ = r.store.SetThreadModel(ctx, t.ID, desiredModel)
+	} else if nodeID == domain.LocalNodeID && cfg.Provider == "mock" && t.Model == "" {
+		_ = r.store.SetThreadModel(ctx, t.ID, modelLabel)
+	}
 
 	turn, err := r.store.StartTurn(ctx, t.ID, modelLabel)
 	if err != nil {
@@ -384,6 +391,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 
 	runCtx, watchdog := startActivityWatchdog(ctx, sessionIdleTimeout, sessionMaxDuration)
 	run := &activeSessionRun{
+		nodeID:    nodeID,
 		cancel:    watchdog.Cancel,
 		watchdog:  watchdog,
 		permChans: map[string]chan string{},
@@ -419,7 +427,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 	var usageIn, usageOut int
 	var runErr error
 
-	if cfg.Provider == "mock" {
+	if nodeID == domain.LocalNodeID && cfg.Provider == "mock" {
 		finalText, usageIn, usageOut, runErr = r.runMockACPTurn(runCtx, t, turn, project, dir, run)
 		if !turn.StartedAt.IsZero() {
 			if durMs := time.Since(turn.StartedAt).Milliseconds(); durMs > 0 {
@@ -430,7 +438,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 		}
 	} else {
 		var res acpTurnResult
-		res, runErr = r.runRealACPTurn(runCtx, t, turn, project, dir, run, interrupted, isRecovered)
+		res, runErr = r.runRealACPTurn(runCtx, t, turn, project, dir, nodeID, nodeName, effectiveEngine, run, interrupted, isRecovered)
 		finalText = res.FinalText
 		finalSegMs = res.FinalSegmentMs
 		lastFlushedText = res.LastFlushedText
@@ -524,9 +532,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 	_ = r.store.CompleteAllTodos(ctx, t.ID)
 	ev, _ = r.store.CompleteThread(ctx, t.ID)
 	r.publishEvent(ev)
-	if !isAutopilotThreadTitle(t.Title) {
-		r.notifyCoordinatorReport(ctx, t, "completed", reportSummary, turnArtIDs)
-	}
+	r.notifyCoordinatorReport(ctx, t, "completed", reportSummary, turnArtIDs)
 	r.scheduleSessionMemorySync(ctx, t, "completed", reportSummary, turnArtIDs)
 	return false, false, nil
 }
@@ -541,9 +547,7 @@ func (r *Runtime) failSession(ctx context.Context, t domain.Thread, cause string
 	if err == nil {
 		r.publishMessage(ctx, msg)
 	}
-	if !isAutopilotThreadTitle(t.Title) {
-		r.notifyCoordinatorReport(ctx, t, "failed", cause, nil)
-	}
+	r.notifyCoordinatorReport(ctx, t, "failed", cause, nil)
 	return nil
 }
 
@@ -625,65 +629,109 @@ func (s *turnSegmentBuffer) BuildResult(usageIn, usageOut int) acpTurnResult {
 	}
 }
 
-func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn domain.Turn, project domain.Project, dir string, run *activeSessionRun, interrupted bool, recovered bool) (acpTurnResult, error) {
+func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn domain.Turn, project domain.Project, dir, nodeID, nodeName, effectiveEngine string, run *activeSessionRun, interrupted bool, recovered bool) (acpTurnResult, error) {
 	cfg := r.Config()
-	engine := cfg.CLI.Engine
-	if engine == "" {
-		engine = "agy"
+	isRemote := nodeID != domain.LocalNodeID
+	if isRemote {
+		if strings.TrimSpace(dir) == "" {
+			return acpTurnResult{}, fmt.Errorf("项目「%s」尚未配置远程节点「%s」的本地代码目录，请先在项目设置「多机目录映射」中配置该机器上的项目路径（或启动 agu agent 时传 --root %s=<本地路径>）", project.Name, nodeName, project.ID)
+		}
+		if r.nodeHub == nil || !r.nodeHub.IsOnline(nodeID) {
+			return acpTurnResult{}, fmt.Errorf("远程节点「%s」当前离线，请确认该电脑已运行 agu agent 并保持连接", nodeName)
+		}
 	}
+
 	desiredModel := strings.TrimSpace(t.Model)
-	if desiredModel == "" || desiredModel == "agy-default" || desiredModel == "gemini-cli" || desiredModel == "mock-acp" {
-		desiredModel = strings.TrimSpace(cfg.CLI.Model)
+	if desiredModel == "" || desiredModel == "agy-default" || desiredModel == "claude-default" || desiredModel == "gemini-cli" || desiredModel == "gemini-cli-default" || desiredModel == "mock-acp" {
+		if !isRemote && effectiveEngine == cfg.CLI.Engine {
+			desiredModel = strings.TrimSpace(cfg.CLI.Model)
+		} else {
+			desiredModel = ""
+		}
 	}
 
-	var bin string
-	var args []string
-	var env []string
+	resumed := strings.TrimSpace(t.CLISessionID) != ""
+	sysPrompt := ""
+	if !resumed {
+		sysPrompt = r.buildSessionSystemContext(ctx, t, project, dir)
+	}
+	promptText := r.buildSessionPromptWithMode(ctx, t, project, dir, resumed, true, interrupted, recovered)
 
-	if engine == "agy" {
-		var err error
-		bin, err = providers.ResolveAgyBinary(cfg.CLI.Binary)
-		if err != nil {
-			return acpTurnResult{}, err
+	// Pass user image attachments as base64 in AttachmentInput, and non-image files with
+	// ID + LocalPath (local only; remote agents download via /api/uploads/{id}).
+	var userAtts []resolvedAttachment
+	if !(resumed && recovered) {
+		userAtts = r.latestUserAttachments(ctx, t.ID, resumed)
+	}
+	attInputs := make([]executor.AttachmentInput, 0, len(userAtts))
+	for _, a := range userAtts {
+		name := strings.TrimSpace(a.Attachment.Name)
+		if name == "" {
+			name = filepath.Base(a.Path)
 		}
-		args = []string{"acp", "--stdio"}
-		if cfg.CLI.Sandbox {
-			args = append(args, "--sandbox")
+		item := executor.AttachmentInput{
+			ID:      a.Attachment.ID,
+			Name:    name,
+			Mime:    a.Mime,
+			Size:    a.Size,
+			IsImage: a.IsImage,
 		}
-		if len(cfg.CLI.ExtraArgs) > 0 {
-			args = append(args, cfg.CLI.ExtraArgs...)
+		if !isRemote {
+			item.LocalPath = a.Path
 		}
-		env = os.Environ()
-	} else {
-		var prefix []string
-		var err error
-		bin, prefix, _, err = providers.ResolveCLIBinary(cfg.CLI.Binary)
-		if err != nil {
-			return acpTurnResult{}, err
+		if a.IsImage {
+			if st, serr := os.Stat(a.Path); serr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8<<20 {
+				if data, err := os.ReadFile(a.Path); err == nil && len(data) <= 8<<20 {
+					item.DataBase64 = base64.StdEncoding.EncodeToString(data)
+				}
+			}
 		}
-		args = append([]string{}, prefix...)
-		args = append(args, "--acp", "--skip-trust")
-		if t.Mode == domain.ModeReadOnly || t.Mode == domain.ModeVerify {
-			args = append(args, "--approval-mode", "plan")
+		attInputs = append(attInputs, item)
+	}
+
+	req := executor.TurnRequest{
+		ProjectID:        project.ID,
+		ThreadID:         t.ID,
+		TurnID:           turn.ID,
+		WorkDir:          dir,
+		Engine:           effectiveEngine,
+		Model:            desiredModel,
+		Mode:             t.Mode,
+		PermissionPolicy: cfg.CLI.PermissionPolicy,
+		ProtectedPaths:   cfg.Protected,
+		Sandbox:          cfg.CLI.Sandbox,
+		CLISessionID:     strings.TrimSpace(t.CLISessionID),
+		SystemPrompt:     sysPrompt,
+		PromptText:       promptText,
+		Attachments:      attInputs,
+		MCPRole:          mcpRoleForThread(project.ID, t),
+	}
+	if !isRemote {
+		if effectiveEngine == cfg.CLI.Engine {
+			req.Binary = cfg.CLI.Binary
 		}
-		if desiredModel != "" {
-			args = append(args, "-m", desiredModel)
+		req.ExtraArgs = cfg.CLI.ExtraArgs
+		req.AuthMode = cfg.CLI.AuthMode
+		req.APIKey = cfg.APIKey()
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			port := "17890"
+			if _, p, err := net.SplitHostPort(cfg.Server.Listen); err == nil && p != "" {
+				port = p
+			}
+			tok := strings.TrimSpace(cfg.Server.InternalToken)
+			if tok == "" {
+				tok = strings.TrimSpace(cfg.Server.Token)
+			}
+			req.MCPCommand = exe
+			req.MCPServerURL = "http://127.0.0.1:" + port
+			req.MCPToken = tok
+			req.MCPTokenHeader = "X-AGU-Token"
 		}
-		if cfg.CLI.Sandbox {
-			args = append(args, "--sandbox")
-		}
-		if len(cfg.CLI.ExtraArgs) > 0 {
-			args = append(args, cfg.CLI.ExtraArgs...)
-		}
-		env = providers.BuildCLIEnv(cfg.CLI.AuthMode, cfg.APIKey())
 	}
 
 	segs := newTurnSegmentBuffer(turn.StartedAt)
 	var seenToolMu sync.Mutex
 	seenTools := map[string]bool{}
-	var stderrMu sync.Mutex
-	var stderrTail []string
-	var activeTurn atomic.Bool
 
 	// Flush accumulated visible text into a persisted mid-turn assistant chat message
 	// whenever the agent transitions into a new tool call, thinking step, plan update,
@@ -709,12 +757,17 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		}
 	}
 
-	handler := acp.Handler{
-		OnTextDelta: func(delta string) {
-			run.watchdog.Touch()
-			if !activeTurn.Load() {
+	cb := executor.Callbacks{
+		OnSessionID: func(sid string) {
+			sid = strings.TrimSpace(sid)
+			if sid == "" {
 				return
 			}
+			run.setSessionID(sid)
+			_ = r.store.SetCLISessionID(ctx, t.ID, sid)
+		},
+		OnTextDelta: func(delta string) {
+			run.watchdog.Touch()
 			segs.Append(delta)
 			r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
 				"kind": "text", "text": delta,
@@ -722,10 +775,6 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		},
 		OnThoughtDelta: func(delta string) {
 			run.watchdog.Touch()
-			if !activeTurn.Load() {
-				return
-			}
-			// Thinking after visible text always marks a new LLM generation step (e.g. after background wakeup).
 			flushMidTurnProgress()
 			if !r.Config().CLI.ShowActivityTrace {
 				return
@@ -734,13 +783,14 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 				"kind": "thought", "text": delta,
 			})
 		},
+		OnTextReset: func() {
+			segs.ResetCurrent()
+			r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
+				"kind": "text_reset",
+			})
+		},
 		OnToolUpdate: func(u acp.ToolUpdate) {
 			run.watchdog.Touch()
-			if !activeTurn.Load() {
-				return
-			}
-			// Only flush when a NEW tool call starts (never split a streaming sentence when
-			// an earlier background tool emits a late completion update).
 			isNewTool := false
 			if u.ToolCallID != "" {
 				seenToolMu.Lock()
@@ -786,9 +836,6 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		},
 		OnPlan: func(entries []acp.PlanEntry) {
 			run.watchdog.Touch()
-			if !activeTurn.Load() {
-				return
-			}
 			flushMidTurnProgress()
 			items := make([]storage.TodoItem, 0, len(entries))
 			for _, e := range entries {
@@ -796,7 +843,6 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 			}
 			if todos, err := r.store.ReplaceTodosDetailed(ctx, t.ID, items); err == nil {
 				r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "todos.updated", todos)
-				// Let the newly active plan step take over the live running bar cleanly.
 				r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
 					"kind": "focus", "text": "",
 				})
@@ -804,177 +850,44 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		},
 		OnFocus: func(text string) {
 			run.watchdog.Touch()
-			if !activeTurn.Load() {
-				return
-			}
 			flushMidTurnProgress()
 			r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
 				"kind": "focus", "text": strings.TrimSpace(text),
 			})
 		},
-		OnPermission: func(pctx context.Context, req acp.PermissionRequest) acp.PermissionResponse {
-			if activeTurn.Load() {
-				flushMidTurnProgress()
-			}
+		OnPermission: func(pctx context.Context, permReq acp.PermissionRequest) acp.PermissionResponse {
+			flushMidTurnProgress()
 			run.watchdog.Pause()
 			defer run.watchdog.Resume()
-			return r.handleACPPermission(pctx, t, dir, run, req)
+			return r.handleACPPermission(pctx, t, dir, run, permReq)
 		},
 		OnStderr: func(line string) {
 			if strings.TrimSpace(line) != "" {
 				run.watchdog.Touch()
-				stderrMu.Lock()
-				stderrTail = append(stderrTail, line)
-				if len(stderrTail) > 12 {
-					stderrTail = stderrTail[len(stderrTail)-12:]
-				}
-				stderrMu.Unlock()
 			}
 		},
 	}
 
-	client, err := acp.Start(ctx, bin, args, dir, env, handler)
+	var execRes executor.TurnResult
+	var err error
+	if isRemote {
+		execRes, err = r.nodeHub.RunTurn(ctx, nodeID, req, cb)
+	} else {
+		execRes, err = executor.RunTurn(ctx, req, cb)
+	}
+	if sid := strings.TrimSpace(execRes.CLISessionID); sid != "" && sid != t.CLISessionID {
+		run.setSessionID(sid)
+		_ = r.store.SetCLISessionID(ctx, t.ID, sid)
+	}
+
+	out := segs.BuildResult(execRes.UsageIn, execRes.UsageOut)
+	if strings.TrimSpace(out.FinalText) == "" && strings.TrimSpace(out.LastFlushedText) == "" && strings.TrimSpace(execRes.FinalText) != "" {
+		out.FinalText = execRes.FinalText
+	}
 	if err != nil {
-		engineName := "Gemini CLI (ACP)"
-		if engine == "agy" {
-			engineName = "Antigravity CLI (agy acp)"
-		}
-		return acpTurnResult{}, fmt.Errorf("启动 %s 失败: %w", engineName, err)
+		return out, err
 	}
-	defer client.Close()
-	run.setClient(client)
-
-	if err := client.Initialize(ctx); err != nil {
-		stderrMu.Lock()
-		tailCopy := strings.Join(stderrTail, "\n")
-		stderrMu.Unlock()
-		return acpTurnResult{}, fmt.Errorf("ACP 握手失败: %w (stderr: %s)", err, clip(tailCopy, 300))
-	}
-
-	mcps := r.buildMCPServers(project.ID, t)
-	sessionID := t.CLISessionID
-	loaded := false
-	if sessionID != "" && client.SupportsLoadSession() {
-		if err := client.LoadSession(ctx, sessionID, dir, mcps); err == nil {
-			loaded = true
-		}
-	}
-	sysInjected := false
-	if !loaded {
-		sysCtx := ""
-		if client.SupportsSystemPromptAppend() {
-			sysCtx = r.buildSessionSystemContext(ctx, t, project, dir)
-			sysInjected = strings.TrimSpace(sysCtx) != ""
-		}
-		sessionID, err = client.NewSessionWithSystemPrompt(ctx, dir, mcps, sysCtx)
-		if err != nil {
-			return acpTurnResult{}, fmt.Errorf("创建 ACP 会话失败: %w", err)
-		}
-		_ = r.store.SetCLISessionID(ctx, t.ID, sessionID)
-	}
-	run.setSessionID(sessionID)
-
-	// Apply ACP session mode & model for Antigravity ACP (best-effort if supported).
-	if engine == "agy" {
-		if desiredModel != "" {
-			if err := client.SetModel(ctx, sessionID, desiredModel); err != nil {
-				log.Printf("acp set_model %s: %v", desiredModel, err)
-			}
-		}
-		acpMode := "default"
-		if t.Mode == domain.ModeReadOnly || t.Mode == domain.ModeVerify {
-			acpMode = "plan"
-		} else if cfg.CLI.PermissionPolicy == "auto" || cfg.CLI.PermissionPolicy == "yolo" {
-			acpMode = "accept-edits"
-		}
-		if err := client.SetMode(ctx, sessionID, acpMode); err != nil {
-			log.Printf("acp set_mode %s: %v", acpMode, err)
-		}
-	}
-
-	promptText := r.buildSessionPromptWithMode(ctx, t, project, dir, loaded, sysInjected, interrupted, recovered)
-	// Pass user image attachments as ACP image blocks, and pass non-image uploaded files
-	// with their absolute local disk paths so the agent can read/extract/copy them directly.
-	// Skip re-attaching old files when seamlessly resuming a loaded session after a server restart.
-	var userAtts []resolvedAttachment
-	if !(loaded && recovered) {
-		userAtts = r.latestUserAttachments(ctx, t.ID, loaded)
-	}
-	var imgBlocks []acp.ContentBlock
-	var fileLines []string
-	for _, a := range userAtts {
-		if a.IsImage {
-			if st, serr := os.Stat(a.Path); serr == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 8<<20 {
-				if data, err := os.ReadFile(a.Path); err == nil && len(data) <= 8<<20 {
-					imgBlocks = append(imgBlocks, acp.ContentBlock{
-						Type:     "image",
-						Data:     base64.StdEncoding.EncodeToString(data),
-						MimeType: a.Mime,
-					})
-					continue
-				}
-			}
-		}
-		name := strings.TrimSpace(a.Attachment.Name)
-		if name == "" {
-			name = filepath.Base(a.Path)
-		}
-		fileLines = append(fileLines, fmt.Sprintf("- %s（%s，%s）-> %s", name, formatByteSize(a.Size), a.Mime, a.Path))
-	}
-	if len(imgBlocks) > 0 {
-		promptText += fmt.Sprintf("\n\n（注：本轮附带了 %d 张用户上传的图片，已随本条请求直接传入，请直接结合图片内容处理。）", len(imgBlocks))
-	}
-	if len(fileLines) > 0 {
-		promptText += "\n\n（注：本轮附带了以下用户上传的文件，已保存在本地可直接读取、解析或复制到项目中使用：\n" + strings.Join(fileLines, "\n") + "\n）"
-	}
-	blocks := make([]acp.ContentBlock, 0, 1+len(imgBlocks))
-	blocks = append(blocks, acp.ContentBlock{Type: "text", Text: promptText})
-	blocks = append(blocks, imgBlocks...)
-
-	activeTurn.Store(true)
-	res, err := client.Prompt(ctx, sessionID, blocks)
-	if err != nil {
-		return segs.BuildResult(res.PromptTokens, res.CompletionTokens), fmt.Errorf("ACP 执行中断: %w", err)
-	}
-	if strings.EqualFold(res.StopReason, "cancelled") {
-		return segs.BuildResult(res.PromptTokens, res.CompletionTokens), context.Canceled
-	}
-	totalIn, totalOut := res.PromptTokens, res.CompletionTokens
-
-	// Auto-retry once if agy surfaced a bare transient upstream API error (e.g. 404 NOT_FOUND
-	// from expired upstream context cache or 503/504 blip) instead of a real assistant reply.
-	if errBanner := strings.TrimSpace(segs.CurrentText()); isTransientUpstreamErrorText(errBanner) {
-		log.Printf("acp transient upstream error on thread %s (%q); auto-retrying once", t.ID, clip(errBanner, 120))
-		r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
-			"kind": "thought", "text": "\n上游接口偶发瞬断，正在自动重试续跑…\n",
-		})
-		select {
-		case <-ctx.Done():
-			return segs.BuildResult(totalIn, totalOut), context.Canceled
-		case <-time.After(2 * time.Second):
-		}
-		segs.ResetCurrent()
-		r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "turn.delta", map[string]string{
-			"kind": "text_reset",
-		})
-		retryBlocks := []acp.ContentBlock{{
-			Type: "text",
-			Text: "刚才上游模型接口偶发瞬断，请基于当前已完成的步骤直接继续完成本轮任务。",
-		}}
-		res2, err2 := client.Prompt(ctx, sessionID, retryBlocks)
-		totalIn += res2.PromptTokens
-		totalOut += res2.CompletionTokens
-		if err2 != nil {
-			return segs.BuildResult(totalIn, totalOut), fmt.Errorf("ACP 重试中断: %w", err2)
-		}
-		if strings.EqualFold(res2.StopReason, "cancelled") {
-			return segs.BuildResult(totalIn, totalOut), context.Canceled
-		}
-		if errBanner2 := strings.TrimSpace(segs.CurrentText()); isTransientUpstreamErrorText(errBanner2) {
-			return acpTurnResult{UsageIn: totalIn, UsageOut: totalOut}, fmt.Errorf("上游模型接口连续瞬断（%s），请稍后点重试或回复「继续」", clip(errBanner2, 140))
-		}
-	}
-	return segs.BuildResult(totalIn, totalOut), nil
+	return out, nil
 }
 
 // isTransientUpstreamErrorText detects bare upstream API error banners emitted as plain text
@@ -1060,14 +973,6 @@ func (r *Runtime) handleACPPermission(ctx context.Context, t domain.Thread, dir 
 		}
 	}
 
-	// Unattended Autopilot runs must never stall overnight waiting on a human permission card.
-	if isAutopilotThreadTitle(t.Title) {
-		if rej := pickByKind("reject_once", "reject_always"); rej != "" {
-			return acp.PermissionResponse{OptionID: rej}
-		}
-		return acp.PermissionResponse{Cancelled: true}
-	}
-
 	// Pause and surface a crisp Permission Card in the workbench!
 	opts := make([]domain.PermissionOption, 0, len(req.Options))
 	for _, o := range req.Options {
@@ -1144,50 +1049,11 @@ func isDangerousCommand(s string) bool {
 	return false
 }
 
-func mcpRoleForThread(projectID string, t domain.Thread) string {
-	if isAutopilotReviewTitle(t.Title) {
-		return "autopilot-review"
-	}
-	if isAutopilotThreadTitle(t.Title) {
-		return "autopilot-build"
-	}
+func mcpRoleForThread(projectID string, _ domain.Thread) string {
 	if projectID == domain.StudioProjectID {
 		return "studio"
 	}
 	return "standard"
-}
-
-func (r *Runtime) buildMCPServers(projectID string, t domain.Thread) []acp.MCPServerSpec {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil
-	}
-	cfg := r.Config()
-	port := "17890"
-	if _, p, err := net.SplitHostPort(cfg.Server.Listen); err == nil && p != "" {
-		port = p
-	}
-	base := "http://127.0.0.1:" + port
-	tok := strings.TrimSpace(cfg.Server.InternalToken)
-	if tok == "" {
-		tok = strings.TrimSpace(cfg.Server.Token)
-	}
-	env := []acp.MCPEnvVar{}
-	if tok != "" {
-		env = append(env, acp.MCPEnvVar{Name: "AGU_MCP_TOKEN", Value: tok})
-	}
-	return []acp.MCPServerSpec{{
-		Name:    "agu",
-		Command: exe,
-		Args: []string{
-			"mcp-serve",
-			"--server", base,
-			"--project", projectID,
-			"--thread", t.ID,
-			"--role", mcpRoleForThread(projectID, t),
-		},
-		Env: env,
-	}}
 }
 
 // stripGoalSentinels removes internal HTML sentinel comments emitted by agy's native
@@ -1244,13 +1110,17 @@ func isNativeACPSessionCommand(cmd string) bool {
 
 func (r *Runtime) buildSessionSystemContext(ctx context.Context, t domain.Thread, project domain.Project, dir string) string {
 	var b strings.Builder
+	nodeID, nodeName, effectiveEngine := r.ResolveNodeAndEngine(ctx, t)
 	ledger := r.buildWorkspaceLedger(ctx, project, t.ID)
-	fmt.Fprintf(&b, "你是项目「%s」的工作会话，工作目录：%s。\n", project.Name, dir)
+	fmt.Fprintf(&b, "你是项目「%s」的工作会话，运行节点：%s（%s）| 引擎：%s | 工作目录：%s。\n", project.Name, nodeName, nodeID, effectiveEngine, dir)
 	if strings.TrimSpace(project.Goal) != "" {
 		fmt.Fprintf(&b, "项目目标：%s\n", project.Goal)
 	}
 	if strings.TrimSpace(project.Instructions) != "" {
 		fmt.Fprintf(&b, "项目约定：\n%s\n", clip(project.Instructions, 3000))
+	}
+	if nodeID != domain.LocalNodeID {
+		fmt.Fprintf(&b, "\n【多机远程协作 Git 规范】\n1. 你当前运行在远程执行节点「%s」的本地代码副本（目录：%s）。动工前请先 `git fetch origin` 并基于最新 `origin/main` 创建独立功能分支，避免与主节点或其他机器冲突。\n2. 完成后做好本地验证与 commit，在汇报与记忆中统一使用仓库内相对路径（不依赖单机绝对路径），并明确写清所在分支名、提交/推送与 PR/合并状态。\n", nodeName, dir)
 	}
 	if project.ID == domain.StudioProjectID {
 		if portfolio := r.buildStudioPortfolioSummary(ctx); portfolio != "" {
@@ -1279,20 +1149,14 @@ func (r *Runtime) buildSessionSystemContext(ctx context.Context, t domain.Thread
 			fmt.Fprintf(&b, "\n%s\n", gPinned)
 		}
 	}
-	if mcpRoleForThread(project.ID, t) != "autopilot-review" {
-		b.WriteString("\n（任务计划直接用原生 update_steps，工作台会自动同步。）\n")
-	}
+	b.WriteString("\n（任务计划直接用原生 update_steps / TodoWrite，工作台会自动同步。）\n")
 	switch t.Mode {
 	case domain.ModeVerify:
 		b.WriteString("\n【只读验收硬性限制】严格只读验收：不得修改源码，跑通构建与测试并给出明确的通过/失败结论。\n")
 	case domain.ModeReadOnly:
-		if isAutopilotReviewTitle(t.Title) {
-			b.WriteString("\n【独立体验官只读限制】严格只读：不得修改业务源码，请以真实玩家视角看画面/试玩体验，用简洁大白话输出体验感受反馈。\n")
-		} else {
-			b.WriteString("\n【只读模式硬性限制】严格只读：不得修改源码，分析后给出结论或通过 agu_publish_artifact 发布方案。\n")
-		}
+		b.WriteString("\n【只读模式硬性限制】严格只读：不得修改源码，分析后给出结论或通过 agu_publish_artifact 发布方案。\n")
 	}
-	if !isAutopilotThreadTitle(t.Title) && t.Mode != domain.ModeVerify {
+	if t.Mode != domain.ModeVerify {
 		b.WriteString("\n" + resolvePrompt(r.Config().Prompts.SessionWork, DefaultSessionWorkRules) + "\n")
 	}
 	return strings.TrimSpace(b.String())
@@ -1558,7 +1422,7 @@ func (r *Runtime) runMockACPTurn(ctx context.Context, t domain.Thread, turn doma
 	r.publishEphemeral(t.ProjectID, t.ID, turn.ID, "todos.updated", todos)
 
 	// Optional interactive Decision demo if user prompt asks for choice/scheme
-	if !isAutopilotThreadTitle(t.Title) && (strings.Contains(lastUser, "选择") || strings.Contains(lastUser, "分叉")) && turn.Seq == 1 {
+	if (strings.Contains(lastUser, "选择") || strings.Contains(lastUser, "分叉")) && turn.Seq == 1 {
 		dec, err := r.store.CreateDecision(ctx, t.ProjectID, t.ID, "界面视觉方案你想优先走哪种风格？", []domain.DecisionOption{
 			{ID: "obsidian", Label: "深空黑曜石（推荐）", Detail: "低噪深色层叠表面 + 柔和微光分隔线"},
 			{ID: "paper", Label: "极简暖白编辑风", Detail: "高可读浅色纸面质感，适合长时间文档阅读"},
@@ -1575,7 +1439,7 @@ func (r *Runtime) runMockACPTurn(ctx context.Context, t domain.Thread, turn doma
 	}
 
 	// Optional interactive Permission demo if prompt mentions push/deploy
-	if !isAutopilotThreadTitle(t.Title) && (strings.Contains(strings.ToLower(lastUser), "push") || strings.Contains(lastUser, "发布")) {
+	if strings.Contains(strings.ToLower(lastUser), "push") || strings.Contains(lastUser, "发布") {
 		resp := r.handleACPPermission(ctx, t, dir, run, acp.PermissionRequest{
 			ToolCallID: "mock_perm_" + turn.ID,
 			Title:      "执行外部发布命令",
@@ -1641,9 +1505,7 @@ func (r *Runtime) runMockACPTurn(ctx context.Context, t domain.Thread, turn doma
 	}
 
 	report := fmt.Sprintf("### 执行完成\n\n已针对「**%s**」完成本轮推进：\n\n- 读取项目上下文并按计划拆分 3 个步骤执行\n- 已运行 `go test ./...` 验证通过\n- 交付文档已发布至右侧 **成果** 面板，可直接预览", t.Title)
-	if isAutopilotReviewTitle(t.Title) {
-		report = "实机试玩感受：核心交互已经跑通，但画面层次还偏素，角色与建筑细节不够贴合参考图风格；建议下一轮放开思路把视觉质感与即时操作爽感拉满。"
-	} else if t.Mode == domain.ModeVerify {
+	if t.Mode == domain.ModeVerify {
 		report = fmt.Sprintf("### 独立验收通过\n\n- 只读检查工作目录 `%s`，未修改任何源码\n- `go test ./...` 与前端构建均通过\n- 未发现回归或越界改动，可以放心合并。", dir)
 	}
 	for _, chunk := range splitRunes(report, 18) {

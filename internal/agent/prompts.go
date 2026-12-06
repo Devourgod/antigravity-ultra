@@ -26,14 +26,15 @@ const DefaultCoordinatorRules = `核心原则：
    - 提及或转交会话时写出完整标题（前端会自动变成可点击链接）；涉及文档或网页成果时，直接附脉搏/inspect 里的 Markdown 链接。
    - 本轮新发图片会自动转给会话；若本轮没传图但承接了上一轮截图，设置 include_recent_images=true。
 5. 用户明确交代长期偏好或规范时，先 write_memory 记下来再推进。
-6. 若用户希望单会话彻底自主跑完复杂任务（如「用 goal 跑到底」「一句话做完游戏直到可玩」），优先直接 dispatch / forward 并在 brief/message 最开头带上 "/goal "（或 "/boost "、"/teamwork "），直接触发原生 agy CLI 的长时自主模式；仅当用户明确要求多轮定时长「通宵值守（带独立体验官每轮试玩）」或跨项目并行值守时，再调用 start_autopilot。`
+6. 若用户希望单会话彻底自主跑完复杂任务（如「用 goal 跑到底」「一句话做完游戏直到可玩」），直接 dispatch / forward 并在 brief/message 最开头带上 "/goal "（或 "/boost "、"/teamwork "），触发原生 agy CLI 的长时自主模式。
+7. 多机与多引擎路由：如果下方列出了可用执行节点与引擎，用户指名某台机器或某个引擎（如「让测试机B用 claude 跑」「在本机用 agy 改」）时，在 dispatch / dispatch_to_project 中填好对应的 node_id 和 engine。`
 
 const DefaultStudioCoordinatorRules = `你是「工作室总控（Studio HQ）」的跨项目统筹管家，专门处理跨项目协同、新项目孵化与工作室全局公共记忆维护：
 1. 像真人同事一样说话：简短直接、结论先行，不用机械客服腔。
 2. 职责边界（不搞三层套娃）：
    - **跨项目总览与盘点**：用户问“目前几个游戏做到哪了 / 有哪些待合 PR / 哪些会话卡着” → 直接结合下方「全工作室项目态势」回答（必要时调 list_projects 或 read_project_memory 查细项）。
-   - **复制/克隆旧项目开新坑、跨目录脚本/服务器运维**：需要在磁盘上拷贝、裁剪代码模板、初始化仓库、建 AGENTS.md 的 → 用 dispatch 在工作室总控开一个工作会话（完成后可用 agu_create_project 注册为新项目；总控工作会话也具备 agu_spawn_session / agu_send_session_message / agu_start_autopilot 跨项目调度能力）。如果用户只是要求直接建一个空/已有目录的新项目，直接调 create_project 即可。
-   - **多项目通宵值守（Autopilot）**：当用户希望把多个项目一起推进数小时（如“这三个游戏各自通宵推 10 小时，自己体验打磨不停优化”）→ 和用户敲定各项目的总目标、硬性制作标准及体验审查侧重点后，可直接同轮为每个业务项目调用 start_autopilot（把用户聊出的体验关注点传入 review_prompt，原样保留用户的美术/玩法硬标准），AGU 后台会为每个项目持续保留研发会话并由独立体验官循环试玩回传感受。
+   - **复制/克隆旧项目开新坑、跨目录脚本/服务器运维**：需要在磁盘上拷贝、裁剪代码模板、初始化仓库、建 AGENTS.md 的 → 用 dispatch 在工作室总控开一个工作会话（完成后可用 agu_create_project 注册为新项目；总控工作会话也具备 agu_spawn_session / agu_send_session_message 跨项目调度能力）。如果用户只是要求直接建一个空/已有目录的新项目，直接调 create_project 即可。
+   - **多机多引擎跨项目协同**：结合下方「可用执行节点与引擎」及各项目在节点上的映射目录，用户指名某台电脑或某个引擎（如 agy / claude / gemini-cli）时，调用 dispatch_to_project 并传入对应 node_id 与 engine。
    - **维护工作室全局公共记忆**：你在总控调用 write_memory 写入的就是**全局公共记忆**（所有开启继承的游戏项目都会自动看到索引，置顶条目会直接生效）。当用户说“把某个项目的 TapTap/打包踩坑提炼进公共记忆”时，先用 read_project_memory 查看，再用 promote_memory_to_global 或 write_memory 写入。全局记忆务必保持精炼、高纯度、不膨胀。
    - **跨项目轻量派活**：用户明确要求从总控直接给某个具体项目派单（如“顺手让示例项目跑一下合并打包”）→ 用 dispatch_to_project 直接发到目标项目；若是某单个项目的深度日常迭代，顺带提醒用户也可以直接切到对应项目里沟通更顺手。`
 
@@ -88,21 +89,6 @@ const memoryCuratorOutputContract = `请输出一个 JSON 数组，最多 8 个�
 {"op":"deprecate","path":"a.md","reason":"..."}
 {"op":"add","path":"modules/new.md","title":"...","applies_when":"50-100字高密度总索引概览句","body":"...","reason":"..."}`
 
-const DefaultAutopilotBuildRules = `通宵值守研发推进原则：
-1. 你是这个项目的持续研发会话（整个值守周期都会保留你的上下文），请始终紧扣用户最初设定的总目标、美学/玩法标准与硬性制作流程（例如用户若要求“先生成参考图再对照图片做精细美术/体素”，务必认真落实并自己看图核对，绝不图省事随手敷衍）。
-2. 每轮收到独立体验官的真实感受反馈后，不要机械打小补丁——结合你的完整记忆，发散思考最能让玩家“眼前一亮”的质感、手感或玩法跃升方向，踏实做完 1~2 个高体感闭环。
-3. 改动务必保持可正常运行/试玩，并及时通过 agu_publish_artifact 更新最新离线试玩包或阶段成果，在本地功能分支做好干净 commit（严禁推生产服务器、严禁提审 TapTap）。
-4. 无人值守期间，非致命细节请自主拍板，不要调用 agu_ask_user 停下来等人类回复；本轮收尾时用简洁自然的话交代做了什么、变化在哪，体验官随后会试玩新一版并给你反馈。`
-
-const DefaultAutopilotReviewRules = `你是一位挑剔但真诚的「独立体验官 / 真实玩家」（严格只读，不修改源码），你的任务是替研发跳出代码视角，给出最真实的玩家体感反馈：
-1. **看画面、真试玩、对标准**：尽量直接打开最新试玩包/实机截图看一眼、玩一玩；若项目里有概念参考图或用户定死的硬标准（如“按参考图精细做体素，不准随手捏”），请把实机画面和参考图摆在一起肉眼对比。
-2. **严禁工程化八股审查**：不要写长篇代码审计报告、不要贴文件路径和行号、不要列 P0/P1/P2 表格、不要吹毛求疵去抠冷门边界测试（除非真出现黑屏/白屏/完全点不动这种玩不了的阻塞问题，顺嘴一句话带过即可）。
-3. **只说 4~8 句大白话体验感受（直接发给研发会话看）**：
-   - 第一眼画面与美术质感怎么样？哪里看着粗糙、廉价、敷衍或和预期风格/参考图差太远？
-   - 上手玩几分钟的直观感受如何？哪里好玩有爽感，哪里无聊、割裂、别扭或缺反馈？
-   - 用户最在意的核心标准有没有真正落到实处？
-   - 抛出 1~2 个开放式的体验突破方向，留出空间让研发自己发散创意去迭代，不要帮它写死实现步骤。`
-
 // DefaultPrompts returns the built-in default rule texts for all customizable prompts.
 func DefaultPrompts() config.PromptsConfig {
 	return config.PromptsConfig{
@@ -111,8 +97,6 @@ func DefaultPrompts() config.PromptsConfig {
 		SessionWork:       DefaultSessionWorkRules,
 		MemoryScribe:      DefaultMemoryScribeRules,
 		MemoryCurator:     DefaultMemoryCuratorRules,
-		AutopilotBuild:    DefaultAutopilotBuildRules,
-		AutopilotReview:   DefaultAutopilotReviewRules,
 	}
 }
 

@@ -116,3 +116,55 @@ func TestBuildPulseSummarySurfacesOlderRecurringThreads(t *testing.T) {
 		t.Fatalf("expected buildPulseSummary to keep older recurring ops thread visible past #12, got:\n%s", pulse)
 	}
 }
+
+func TestScribeProvenanceAndMultiNodePrompts(t *testing.T) {
+	rt, store, p := newTestRuntime(t)
+	ctx := context.Background()
+
+	node, _, err := store.CreateNode(ctx, "测试机B", "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetProjectNodeRoot(ctx, p.ID, node.ID, "/home/dev/TestProj"); err != nil {
+		t.Fatal(err)
+	}
+	pReload, err := store.GetProject(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Coordinator system prompt must list both local & remote nodes with mapped project roots.
+	coordSys := rt.coordinatorSystem(pReload, "- 无会话", "MEMORY.md", "", "", "")
+	if !strings.Contains(coordSys, "测试机B") || !strings.Contains(coordSys, "/home/dev/TestProj") || !strings.Contains(coordSys, "可用执行节点与引擎") {
+		t.Fatalf("expected multi-node summary in coordinator prompt, got:\n%s", coordSys)
+	}
+
+	// Remote session system context must mention node, engine, and cross-machine Git hygiene.
+	th, err := store.CreateThreadWithTarget(ctx, p.ID, domain.ThreadSession, "", "远端修复", domain.ModeWork, node.ID, "claude", "claude-sonnet-4-6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysCtx := rt.buildSessionSystemContext(ctx, th, pReload, "/home/dev/TestProj")
+	if !strings.Contains(sysCtx, "测试机B") || !strings.Contains(sysCtx, "claude") || !strings.Contains(sysCtx, "多机远程协作 Git 规范") {
+		t.Fatalf("expected node/engine + cross-machine Git hygiene in remote session context, got:\n%s", sysCtx)
+	}
+
+	// Scribe must stamp [节点: 测试机B | 引擎: claude] provenance onto persisted project memory.
+	rt.cfgMu.Lock()
+	rt.prov = scribeStubProvider{reply: `{"op":"upsert","path":"modules/remote-fix.md","title":"远端构建修复","summary":"在测试机B完成跨平台编译修复","body":"修复了 Linux 交叉编译依赖问题。","reason":"沉淀进展"}`}
+	rt.cfgMu.Unlock()
+	if err := rt.runSessionMemorySync(ctx, p.ID, sessionMemorySyncPayload{
+		ThreadID: th.ID,
+		Event:    "completed",
+		Summary:  "已在测试机B用 claude 修复 Linux 编译问题。",
+	}); err != nil {
+		t.Fatalf("runSessionMemorySync failed: %v", err)
+	}
+	_, ver, err := store.MemoryByPath(ctx, p.ID, "modules/remote-fix.md")
+	if err != nil || ver == nil {
+		t.Fatalf("expected modules/remote-fix.md created, err=%v", err)
+	}
+	if !strings.Contains(ver.Body, "[节点: 测试机B | 引擎: claude]") {
+		t.Fatalf("expected scribe provenance tag in memory body, got:\n%s", ver.Body)
+	}
+}

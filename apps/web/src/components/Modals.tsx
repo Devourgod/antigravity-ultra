@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Save,
   ScrollText,
+  Server,
   Shield,
   SlidersHorizontal,
   Sparkles,
@@ -34,13 +35,16 @@ import type {
   MemoryStats,
   Message,
   ModelOption,
+  NodeInfo,
   Project,
   ProjectWebPage,
   Settings,
   SystemStatus,
 } from '../types';
 import { api, withToken } from '../api';
+import { getModelsForTarget } from '../nodes';
 import { Markdown } from './Markdown';
+import { NodesSettingsPane, ProjectNodeRootsEditor } from './NodesSettingsPane';
 import { PromptSettingsPane } from './PromptSettingsPane';
 
 function ModalFrame({
@@ -85,17 +89,22 @@ function ModalFrame({
 
 export function ProjectModal({
   project,
+  nodes,
   onClose,
   onSaved,
+  onRootsSaved,
 }: {
   project?: Project;
+  nodes?: NodeInfo[];
   onClose: () => void;
   onSaved: (p: Project) => void;
+  onRootsSaved?: (projectId: string, roots: Record<string, string>) => void;
 }) {
   const [name, setName] = useState(project?.name || '');
   const [root, setRoot] = useState(project?.root || '');
   const [goal, setGoal] = useState(project?.goal || '');
   const [instructions, setInstructions] = useState(project?.instructions || '');
+  const [draftRoots, setDraftRoots] = useState<Record<string, string>>(project?.nodeRoots || {});
   const [err, setErr] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -107,6 +116,19 @@ export function ProjectModal({
       const saved = project
         ? await api.updateProject(project.id, { name, goal, instructions })
         : await api.createProject({ name, root, goal, instructions });
+      if (project) {
+        const baseline = project.nodeRoots || {};
+        const dirtyEntries = Object.entries(draftRoots).filter(
+          ([nid, path]) => (path || '').trim() !== (baseline[nid] || '').trim(),
+        );
+        let latestRoots: Record<string, string> | null = null;
+        for (const [nid, path] of dirtyEntries) {
+          latestRoots = await api.setProjectNodeRoot(project.id, nid, (path || '').trim());
+        }
+        if (latestRoots) {
+          onRootsSaved?.(project.id, latestRoots);
+        }
+      }
       onSaved(saved);
       onClose();
     } catch (ex) {
@@ -164,6 +186,17 @@ export function ProjectModal({
             className="w-full px-3 py-2 rounded-[8px] bg-[#0c0f13] border border-[#232a34] focus:border-[#7aa7f7]/50 outline-none text-[13px] text-[#e6eaf0] resize-y"
           />
         </div>
+        {project && (
+          <div className="pt-3 border-t border-[#232a34]">
+            <ProjectNodeRootsEditor
+              project={project}
+              nodes={nodes}
+              draftRoots={draftRoots}
+              onDraftChange={setDraftRoots}
+              onRootsSaved={onRootsSaved}
+            />
+          </div>
+        )}
         {err && <div className="text-[12px] text-[#ef7a7a]">{err}</div>}
         <div className="flex justify-end gap-2 pt-1">
           <button
@@ -190,30 +223,42 @@ export function ProjectModal({
 /* v1 Left-Nav Settings Modal combining Engine/Models + Project General + Project Memory */
 const SETTINGS_CACHE_KEY = 'agu.settings.cache.v1';
 
+export type SettingsTab = 'engine' | 'nodes' | 'prompts' | 'general' | 'memory';
+
 export function SettingsModal({
   project,
+  initialTab = 'engine',
   initialStatus = null,
   initialModels = [],
+  nodes = [],
   onClose,
   onUpdated,
+  onNodesChanged,
   onModelsLoaded,
   onProjectSaved,
+  onProjectRootsSaved,
   onDeleteProject,
   onOpenMemory,
   onOpenMemoryIndex,
 }: {
   project?: Project;
+  initialTab?: SettingsTab;
   initialStatus?: SystemStatus | null;
   initialModels?: ModelOption[];
+  nodes?: NodeInfo[];
   onClose: () => void;
   onUpdated: () => void;
+  onNodesChanged?: (nodes: NodeInfo[]) => void;
   onModelsLoaded?: (models: ModelOption[]) => void;
   onProjectSaved?: (p: Project) => void;
+  onProjectRootsSaved?: (projectId: string, roots: Record<string, string>) => void;
   onDeleteProject?: (p: Project) => void;
   onOpenMemory?: (path: string, edit?: boolean) => void;
   onOpenMemoryIndex?: (memories: Memory[]) => void;
 }) {
-  const [tab, setTab] = useState<'engine' | 'prompts' | 'general' | 'memory'>('engine');
+  const [tab, setTab] = useState<SettingsTab>(() =>
+    !project && (initialTab === 'general' || initialTab === 'memory') ? 'engine' : initialTab,
+  );
   const [status, setStatus] = useState<SystemStatus | null>(initialStatus);
   const [settings, setSettings] = useState<Settings | null>(() => {
     try {
@@ -409,9 +454,18 @@ export function SettingsModal({
     }
   };
 
-  const navItems = [
-    { id: 'engine' as const, label: '引擎与模型', icon: Sparkles },
-    { id: 'prompts' as const, label: '系统提示词', icon: ScrollText },
+  const navItems: Array<{ id: SettingsTab; label: string; icon: typeof Sparkles; badge?: string }> = [
+    { id: 'engine', label: '引擎与模型', icon: Sparkles },
+    {
+      id: 'nodes',
+      label: '节点管理',
+      icon: Server,
+      badge:
+        nodes.length > 0
+          ? `${nodes.filter((n) => n.isLocal || n.online).length}/${nodes.length}`
+          : undefined,
+    },
+    { id: 'prompts', label: '系统提示词', icon: ScrollText },
     ...(project
       ? [
           { id: 'general' as const, label: '项目通用', icon: SlidersHorizontal },
@@ -419,6 +473,22 @@ export function SettingsModal({
         ]
       : []),
   ];
+
+  const claudeDetected =
+    status?.claudeAvailable ??
+    Boolean(status?.engines?.find((e) => e.engine === 'claude')?.available);
+  const claudePath =
+    status?.claudeResolvedPath ||
+    status?.engines?.find((e) => e.engine === 'claude')?.resolvedPath;
+  const executorModels = settings
+    ? getModelsForTarget(nodes, 'local', settings.cliEngine, models, status ?? undefined)
+    : models;
+  const providerModels = settings
+    ? (() => {
+        const specific = getModelsForTarget(nodes, 'local', settings.provider, models, status ?? undefined);
+        return specific.length > 0 ? specific : models;
+      })()
+    : models;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-8">
@@ -456,7 +526,12 @@ export function SettingsModal({
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 text-[#7aa7f7] shrink-0" />
-                  <span>{it.label}</span>
+                  <span className="flex-1 text-left">{it.label}</span>
+                  {it.badge && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#0c0f13] border border-[#232a34] text-[#98a2b3] tabular-nums">
+                      {it.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -475,14 +550,14 @@ export function SettingsModal({
                       <div>
                         <h3 className="text-[15px] font-semibold text-[#e6eaf0]">引擎、模型与订阅</h3>
                         <p className="text-[12.5px] text-[#98a2b3] mt-1">
-                          默认通过 Antigravity CLI (agy acp) 直连反重力订阅额度，也可切换 Gemini CLI 或 API Key SDK。
+                          支持 Antigravity CLI (agy)、Claude Code CLI (claude)、Gemini CLI 或 API Key SDK，单会话也可随时切换不同节点与引擎。
                         </p>
                       </div>
                       <button
                         type="button"
                         disabled={modelsLoading}
                         onClick={() => void refreshModelsLive()}
-                        title="重新从 agy 拉取最新可用模型列表"
+                        title="重新拉取最新可用模型列表"
                         className="shrink-0 h-[28px] px-2.5 rounded-[7px] text-[11.5px] border border-[#232a34] bg-[#12161c] hover:border-[#7aa7f7]/50 text-[#98a2b3] hover:text-[#e6eaf0] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
                       >
                         <RefreshCw className={`w-3 h-3 ${modelsLoading ? 'animate-spin text-[#7aa7f7]' : ''}`} />
@@ -490,8 +565,11 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                  <div className="grid sm:grid-cols-2 gap-2.5">
-                    <div className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5">
+                  <div className="grid sm:grid-cols-3 gap-2.5">
+                    <div
+                      title={status?.agyResolvedPath || ''}
+                      className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
+                    >
                       {!status ? (
                         <Loader2 className="w-4 h-4 text-[#8b95a6] animate-spin mt-0.5 shrink-0" />
                       ) : status.agyAvailable ? (
@@ -500,17 +578,42 @@ export function SettingsModal({
                         <AlertCircle className="w-4 h-4 text-[#e2b04a] mt-0.5 shrink-0" />
                       )}
                       <div className="text-[12px] min-w-0">
-                        <div className="font-medium text-[#e6eaf0]">Antigravity CLI (agy)</div>
+                        <div className="font-medium text-[#e6eaf0]">Antigravity (agy)</div>
                         <div className="text-[#8b95a6] mt-0.5 truncate">
                           {!status
-                            ? '正在检测运行环境…'
+                            ? '检测中…'
                             : status.agyAvailable
-                              ? '已就绪 · 复用反重力订阅额度'
-                              : '未检测到 agy.exe'}
+                              ? '已就绪 · 反重力订阅'
+                              : '未检测到 agy'}
                         </div>
                       </div>
                     </div>
-                    <div className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5">
+                    <div
+                      title={claudePath || ''}
+                      className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
+                    >
+                      {!status ? (
+                        <Loader2 className="w-4 h-4 text-[#8b95a6] animate-spin mt-0.5 shrink-0" />
+                      ) : claudeDetected ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#58c08d] mt-0.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-[#e2b04a] mt-0.5 shrink-0" />
+                      )}
+                      <div className="text-[12px] min-w-0">
+                        <div className="font-medium text-[#e6eaf0]">Claude Code (claude)</div>
+                        <div className="text-[#8b95a6] mt-0.5 truncate">
+                          {!status
+                            ? '检测中…'
+                            : claudeDetected
+                              ? '已就绪 · Claude CLI'
+                              : '未检测到 claude'}
+                        </div>
+                      </div>
+                    </div>
+                    <div
+                      title={status?.cliResolvedPath || ''}
+                      className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
+                    >
                       {!status ? (
                         <Loader2 className="w-4 h-4 text-[#8b95a6] animate-spin mt-0.5 shrink-0" />
                       ) : status.cliAvailable ? (
@@ -522,12 +625,12 @@ export function SettingsModal({
                         <div className="font-medium text-[#e6eaf0]">Gemini CLI (gemini)</div>
                         <div className="text-[#8b95a6] mt-0.5 truncate">
                           {!status
-                            ? '正在检测运行环境…'
+                            ? '检测中…'
                             : status.cliAvailable
                               ? status.oauthConfigured
-                                ? '已就绪 · 已登录 Google OAuth'
-                                : '已安装 · 需运行 gemini 登录'
-                              : '未安装 @google/gemini-cli'}
+                                ? '已就绪 · Google OAuth'
+                                : '已安装 · 需运行登录'
+                              : '未安装 gemini-cli'}
                         </div>
                       </div>
                     </div>
@@ -541,30 +644,32 @@ export function SettingsModal({
                         onChange={(e) =>
                           setSettings({
                             ...settings,
-                            provider: e.target.value as 'agy' | 'gemini-cli' | 'gemini' | 'mock',
+                            provider: e.target.value as Settings['provider'],
                           })
                         }
                         className="w-full px-2.5 py-2 rounded-[8px] bg-[#12161c] border border-[#232a34] text-[12.5px] text-[#e6eaf0] outline-none truncate"
                       >
                         <option value="agy">Antigravity CLI (agy · 推荐)</option>
+                        <option value="claude">Claude Code CLI (claude)</option>
                         <option value="gemini-cli">Gemini CLI (Google OAuth 订阅)</option>
                         <option value="gemini">Gemini Go SDK (API Key)</option>
                         <option value="mock">Mock (本地演示)</option>
                       </select>
                     </div>
                     <div>
-                      <label className="block text-[12px] text-[#98a2b3] mb-1.5">工作会话 ACP 引擎</label>
+                      <label className="block text-[12px] text-[#98a2b3] mb-1.5">本机默认会话引擎</label>
                       <select
                         value={settings.cliEngine}
                         onChange={(e) =>
                           setSettings({
                             ...settings,
-                            cliEngine: e.target.value as 'agy' | 'gemini-cli',
+                            cliEngine: e.target.value as Settings['cliEngine'],
                           })
                         }
                         className="w-full px-2.5 py-2 rounded-[8px] bg-[#12161c] border border-[#232a34] text-[12.5px] text-[#e6eaf0] outline-none truncate"
                       >
                         <option value="agy">Antigravity ACP (agy acp · 推荐)</option>
+                        <option value="claude">Claude Code CLI (claude -p)</option>
                         <option value="gemini-cli">Gemini CLI ACP (gemini --acp)</option>
                       </select>
                     </div>
@@ -578,10 +683,10 @@ export function SettingsModal({
                         onChange={(e) => setSettings({ ...settings, coordinatorModel: e.target.value })}
                         className="w-full px-2.5 py-2 rounded-[8px] bg-[#12161c] border border-[#232a34] text-[12px] font-mono text-[#e6eaf0] outline-none truncate"
                       >
-                        {!models.some((m) => m.id === settings.coordinatorModel) && settings.coordinatorModel && (
+                        {!providerModels.some((m) => m.id === settings.coordinatorModel) && settings.coordinatorModel && (
                           <option value={settings.coordinatorModel}>{settings.coordinatorModel}</option>
                         )}
-                        {models.map((m) => (
+                        {providerModels.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.name}
                           </option>
@@ -595,10 +700,10 @@ export function SettingsModal({
                         onChange={(e) => setSettings({ ...settings, curatorModel: e.target.value })}
                         className="w-full px-2.5 py-2 rounded-[8px] bg-[#12161c] border border-[#232a34] text-[12px] font-mono text-[#e6eaf0] outline-none truncate"
                       >
-                        {!models.some((m) => m.id === settings.curatorModel) && settings.curatorModel && (
+                        {!providerModels.some((m) => m.id === settings.curatorModel) && settings.curatorModel && (
                           <option value={settings.curatorModel}>{settings.curatorModel}</option>
                         )}
-                        {models.map((m) => (
+                        {providerModels.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.name}
                           </option>
@@ -613,10 +718,10 @@ export function SettingsModal({
                         className="w-full px-2.5 py-2 rounded-[8px] bg-[#12161c] border border-[#232a34] text-[12px] font-mono text-[#e6eaf0] outline-none truncate"
                       >
                         <option value="">引擎默认</option>
-                        {!models.some((m) => m.id === settings.cliModel) && settings.cliModel && (
+                        {!executorModels.some((m) => m.id === settings.cliModel) && settings.cliModel && (
                           <option value={settings.cliModel}>{settings.cliModel}</option>
                         )}
-                        {models.map((m) => (
+                        {executorModels.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.name}
                           </option>
@@ -740,6 +845,16 @@ export function SettingsModal({
               )
             )}
 
+            {tab === 'nodes' && (
+              <NodesSettingsPane
+                initialNodes={nodes}
+                onNodesChanged={(nextNodes) => {
+                  onNodesChanged?.(nextNodes);
+                  onUpdated();
+                }}
+              />
+            )}
+
             {tab === 'prompts' && (
               <PromptSettingsPane
                 settings={settings}
@@ -800,6 +915,17 @@ export function SettingsModal({
                     </button>
                   </div>
                 </form>
+
+                {project.kind !== 'studio' && project.id !== 'prj_studio_hq' && (
+                  <div className="pt-5 border-t border-[#232a34]">
+                    <ProjectNodeRootsEditor
+                      project={project}
+                      nodes={nodes}
+                      onRootsSaved={onProjectRootsSaved}
+                      onGoToNodesTab={() => setTab('nodes')}
+                    />
+                  </div>
+                )}
 
                 {onDeleteProject && (
                   <div className="pt-5 border-t border-[#232a34] flex items-center justify-between gap-4">

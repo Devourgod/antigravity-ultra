@@ -2,7 +2,7 @@
 
 # AGU · Antigravity Ultra
 
-**A fast lookup & routing Coordinator workbench on top of Antigravity CLI (`agy`) & Gemini CLI.**
+**A fast lookup, multi-node & multi-agent Coordinator workbench on top of Antigravity CLI (`agy`), Claude Code CLI (`claude`) & Gemini CLI.**
 
 [English](./README.md) · [简体中文](./README.zh-CN.md)
 
@@ -45,7 +45,7 @@ flowchart LR
   You["You (Desktop / Mobile Browser)<br/>Talk casually in one main chat"] <--> Coord["Lightweight Coordinator<br/>Instant lookup · Smart reuse · Parallel dispatch"]
   Coord -->|"Quick status / preference"| You
   Coord -->|"Same topic → forward"| Old["Existing Work Session<br/>(Full prior context preserved)"]
-  Coord -->|"New / parallel tasks → dispatch"| New["Parallel ACP Work Sessions<br/>(Native agy / gemini)"]
+  Coord -->|"New / parallel tasks → dispatch"| New["Parallel Multi-Node Work Sessions<br/>(Native agy / claude / gemini-cli across PCs)"]
   Old & New -->|"Done / needs decision / new artifact"| Coord
   Old & New -->|"Auto-distilled on completion"| Mem["Topic Memory + Studio Global Memory<br/>(Instant context for future routing & tasks)"]
   Mem -.-> Coord
@@ -64,19 +64,19 @@ flowchart LR
 - Ask Studio HQ across all your repositories at once ("what's blocked?", "spin up 5 blank repos", "tell Project A to run release build") without switching workspaces.
 - **Studio Global Memory**: Save hard-won lessons and pinned conventions once in Studio HQ so every inheriting project automatically follows them.
 
-### 3. Native `agy` / `gemini` Power Underneath (Zero Extra API Fees)
-- Connects straight to your local **Antigravity CLI (`agy acp`)** or **Gemini CLI (`gemini --acp`)** subscription by default (**no API key needed**), with optional support for the official **Google GenAI Go SDK** or an offline zero-cost `--mock` demo mode.
+### 3. Native `agy` / `claude` / `gemini-cli` Power Underneath (Zero Extra API Fees)
+- Connects straight to your local **Antigravity CLI (`agy acp`)**, **Claude Code CLI (`claude -p --output-format stream-json`)**, or **Gemini CLI (`gemini --acp`)** subscription by default (**no API key needed**), with optional support for the official **Google GenAI Go SDK** or an offline zero-cost `--mock` demo mode.
 - **Native slash commands pass right through**: Type `/goal`, `/boost`, `/teamwork`, `/swarm`, `/plan`, `/grill-me`, or `/compact` and AGU hands them directly to `agy` without wrapper interference.
 - **Safe isolation & verification**: Run risky edits inside isolated `git worktree` sandboxes with built-in diff review and one-click merge/discard, or spin up an independent read-only `verify` session anytime.
-- **Smooth desktop responsiveness**: Automatically runs Windows ACP child processes at `BELOW_NORMAL_PRIORITY_CLASS` so heavy builds and browser checks don't stutter your foreground desktop.
+- **Smooth desktop responsiveness**: Automatically runs Windows child processes in Job Objects at `BELOW_NORMAL_PRIORITY_CLASS` so heavy builds and browser checks don't stutter your foreground desktop.
 
 ### 4. Automatic Memory Bookkeeping
-- When a work session wraps up, a background **Memory Scribe** distills real outcomes, touched files, and remaining follow-ups into concise `modules/*.md` notes and `MEMORY.md` (automatically skipping read-only/reviewer threads).
+- When a work session wraps up, a background **Memory Scribe** distills real outcomes, touched files, node/engine provenance (`[节点: ... | 引擎: ...]`), and remaining follow-ups into concise `modules/*.md` notes and `MEMORY.md` (automatically skipping read-only/verify threads).
 - Both the Coordinator and future work sessions stay up to speed without you maintaining status docs by hand.
 
-### 5. Phone-Friendly Artifact Previews & Overnight Autopilot
+### 5. Multi-Node Execution (`agu agent`) & Phone-Friendly Artifact Previews
+- **One Hub, multiple machines (`agu agent`)**: Run a single AGU Hub on your main computer and join any Windows/Linux/macOS worker behind LAN or NAT via a persistent reverse WebSocket (`agu agent --server ... --token ...`)—no public IP or open inbound port needed on worker machines. Configure per-project directory mappings in Project Settings and pick any `<Node> · <Engine>` (`agy` / `claude` / `gemini-cli`) per session or straight from the Coordinator chat.
 - **One-call file sharing (`agu_publish_artifact`)**: Sessions upload any single local file up to 256 MB (standalone HTML playables, images, audio, video, PDF, Markdown, APK/ZIP) and get a link that opens directly on LAN or public HTTPS mobile browsers—no more unusable `127.0.0.1` or local file paths.
-- **Overnight Autopilot**: Set a goal and duration (up to 24h) before bed; AGU keeps **one persistent build session** iterating continuously while an **independent read-only reviewer session** tries each build like a real user and feeds short, candid impressions back into the loop.
 
 ### 6. Transparent Hot-Reloadable Prompts & Multi-User Ready
 - Inspect and trim every role's system prompt visually in **Settings → System Prompts** with instant hot reload.
@@ -91,6 +91,7 @@ flowchart LR
 - **Node.js 20+**
 - **Pick any backend**:
   - **Antigravity CLI (`agy`)** *(recommended default — uses your existing subscription, zero API key)*
+  - **Claude Code CLI (`claude`)** *(uses your local Claude Code login & subscription)*
   - **Gemini CLI (`gemini`)** *(OAuth subscription or `GEMINI_API_KEY`)*
   - **Google GenAI Go SDK** *(set `GEMINI_API_KEY` and switch in Settings)*
   - **Offline `--mock` mode** *(zero cost, built-in simulated coordinator & executor)*
@@ -123,6 +124,9 @@ go build -o bin\agu.exe ./cmd/agu
 
 # Offline zero-cost demo mode
 ./bin/agu serve --mock
+
+# Join a remote Windows/Linux worker machine to the Hub (get token in Settings -> Node Management)
+./bin/agu agent --server http://<hub-host>:17890 --token <agu_node_token> --name "Worker-B"
 ```
 
 Open `http://127.0.0.1:17890` in your browser. Runtime data (SQLite DB, settings, uploads, artifacts) is stored in `.local/` by default.
@@ -160,14 +164,16 @@ Keep AGU running right next to your local repos and GPU, and expose it safely ov
 ## Project Structure
 
 ```text
-cmd/agu/                 CLI entry point, HTTP server bootstrap & built-in MCP server (mcp-serve)
-internal/domain/         Domain models (Project, Thread, Activity, Permission, Decision, Autopilot, Diff)
+cmd/agu/                 CLI entry point, HTTP/WS server bootstrap, remote worker (`agent`) & built-in MCP server (`mcp-serve`)
+internal/domain/         Domain models (Project, Node, Thread, Activity, Permission, Decision, Diff)
 internal/config/         Config & hot-reloadable system prompts storage
-internal/storage/        Pure-Go SQLite schema, migrations, events, auth, memory & artifact store
-internal/providers/      Antigravity CLI (agy), Gemini CLI, Google GenAI Go SDK & Mock providers
+internal/storage/        Pure-Go SQLite schema, migrations, nodes/roots, events, auth, memory & artifact store
+internal/providers/      Antigravity CLI (`agy`), Claude Code CLI (`claude`), Gemini CLI, Google GenAI Go SDK & Mock providers
 internal/acp/            ACP JSON-RPC 2.0 stdio client (streaming updates, permissions, OS priority)
-internal/agent/          Coordinator router, ACP session runtime, Autopilot, worktree diff/merge, Memory Scribe & Curator
-internal/api/            HTTP + SSE API, artifact streaming, multi-user auth & isolated preview server
+internal/executor/       Shared coding-agent engine runner (`agy`, `claude`, `gemini-cli`) used by both Hub & remote agents
+internal/nodes/          Reverse-WebSocket NodeHub & `agu agent` remote worker client with auto-reconnect
+internal/agent/          Coordinator router, multi-node session runtime, worktree diff/merge, Memory Scribe & Curator
+internal/api/            HTTP + SSE + WS API, scoped node-token RBAC, artifact streaming, multi-user auth & isolated preview server
 internal/bus/            In-process real-time pub/sub event bus
 apps/web/                React 19 + TypeScript + Tailwind CSS v4 desktop & mobile workbench
 deploy/                  Cloudflare Tunnel & VPS (frp + Caddy) deployment templates

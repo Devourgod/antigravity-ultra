@@ -99,6 +99,10 @@ func (r *Runtime) ThreadDiff(ctx context.Context, threadID string) (domain.Threa
 		Clean:    true,
 		Files:    []domain.DiffFile{},
 	}
+	if strings.TrimSpace(t.NodeID) != "" && t.NodeID != domain.LocalNodeID {
+		out.Summary = "远程节点会话暂不支持在中心节点直接读取远端本地工作区 Diff"
+		return out, nil
+	}
 	if t.ExecMode == "worktree" && strings.TrimSpace(t.WorkspaceRef) != "" {
 		if info, err := os.Stat(t.WorkspaceRef); err == nil && info.IsDir() {
 			dir = t.WorkspaceRef

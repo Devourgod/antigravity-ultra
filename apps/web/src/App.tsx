@@ -10,6 +10,7 @@ import type {
   Memory,
   Message,
   ModelOption,
+  NodeInfo,
   Project,
   ProjectDetail,
   ProjectWebPage,
@@ -53,8 +54,15 @@ import {
   ProjectModal,
   SettingsModal,
   ViewerModal,
+  type SettingsTab,
   type ViewerState,
 } from './components/Modals';
+import {
+  engineDisplayName,
+  getEffectiveThreadTarget,
+  getModelsForTarget,
+  sortNodes,
+} from './nodes';
 import { setAuthToken } from './api';
 
 function mergeActivityLists(existing: Activity[], incoming: Activity[]): Activity[] {
@@ -77,6 +85,8 @@ function ViewerCoordinatorSidePane({
   threadMap,
   activeThreadId,
   sourceThread,
+  nodes,
+  systemStatus,
   coordStatus,
   coordElapsed,
   liveCoordText,
@@ -98,6 +108,8 @@ function ViewerCoordinatorSidePane({
   threadMap: Map<string, Thread>;
   activeThreadId: string | null;
   sourceThread?: Thread;
+  nodes: NodeInfo[];
+  systemStatus?: SystemStatus;
   coordStatus: CoordinatorStatus | null;
   coordElapsed: string;
   liveCoordText: string;
@@ -273,6 +285,9 @@ function ViewerCoordinatorSidePane({
                     readOnly={readOnly}
                     threads={projectDetail.threads}
                     artifacts={projectDetail.artifacts}
+                    nodes={nodes}
+                    systemStatus={systemStatus}
+                    project={project}
                     onOpen={onOpenThread}
                     onOpenFile={onOpenFile}
                     onOpenUrl={onOpenUrl}
@@ -405,6 +420,7 @@ export default function App() {
   const [diffLoading, setDiffLoading] = useState(false);
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus | undefined>();
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
   const [models, setModels] = useState<ModelOption[]>(() => {
     if (typeof window === 'undefined') return [];
     try {
@@ -453,6 +469,11 @@ export default function App() {
   const [splitSnapHint, setSplitSnapHint] = useState<'none' | 'coord-only' | 'right-only' | null>(null);
   const stageRef = useRef<HTMLElement>(null);
   const [modal, setModal] = useState<null | 'new-project' | 'library' | 'settings' | 'team' | 'sound'>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('engine');
+  const openSettings = useCallback((tab: SettingsTab = 'engine') => {
+    setSettingsTab(tab);
+    setModal('settings');
+  }, []);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => loadSoundSettings().enabled);
   const [viewer, setViewer] = useState<ViewerState | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name: string } | null>(null);
@@ -533,6 +554,7 @@ export default function App() {
         setModal(null);
         setStudioOverview(null);
         setSystemStatus(undefined);
+        setNodes([]);
         setCoordStatus(null);
         setLiveText({});
         setLiveThought({});
@@ -588,6 +610,15 @@ export default function App() {
       .then(persistModels)
       .catch(() => {});
   }, [persistModels]);
+
+  const loadNodes = useCallback(async () => {
+    try {
+      const list = await api.listNodes();
+      setNodes(sortNodes(list));
+    } catch {
+      // ignore transient network errors
+    }
+  }, []);
 
   const loadStudio = useCallback(async () => {
     try {
@@ -821,9 +852,34 @@ export default function App() {
   useEffect(() => {
     if (!authStatus?.authenticated) return;
     void refreshSystem();
+    void loadNodes();
     void loadProjects();
     void loadStudio();
-  }, [authStatus?.authenticated, authStatus?.user?.id, refreshSystem, loadProjects, loadStudio]);
+  }, [authStatus?.authenticated, authStatus?.user?.id, refreshSystem, loadNodes, loadProjects, loadStudio]);
+
+  // Periodic & window-focus refresh for multi-node live online status
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadNodes();
+      }
+    }, 30_000);
+    const onWakeNodes = () => {
+      if (document.visibilityState === 'visible') {
+        void loadNodes();
+      }
+    };
+    window.addEventListener('focus', onWakeNodes);
+    window.addEventListener('online', onWakeNodes);
+    document.addEventListener('visibilitychange', onWakeNodes);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onWakeNodes);
+      window.removeEventListener('online', onWakeNodes);
+      document.removeEventListener('visibilitychange', onWakeNodes);
+    };
+  }, [authStatus?.authenticated, loadNodes]);
 
   useEffect(() => {
     viewerReqIdRef.current += 1;
@@ -1302,15 +1358,16 @@ export default function App() {
             void loadThreadDiff(env.threadId);
           }
         }
+        if (env.type === 'node.updated') {
+          void loadNodes();
+          return;
+        }
         if (
           env.type === 'memory.committed' ||
           env.type === 'memory.consolidated' ||
-          env.type === 'project.updated' ||
-          env.type === 'autopilot.updated'
+          env.type === 'project.updated'
         ) {
-          if (env.type !== 'autopilot.updated') {
-            setContextRefreshTick((n) => n + 1);
-          }
+          setContextRefreshTick((n) => n + 1);
           if (env.type === 'project.updated' && currentProjectId === 'prj_studio_hq') {
             void loadProjects();
           }
@@ -1324,7 +1381,7 @@ export default function App() {
 
     const eventTypes = [
       'project.updated',
-      'autopilot.updated',
+      'node.updated',
       'coordinator.status',
       'thread.created',
       'thread.status_changed',
@@ -1417,7 +1474,7 @@ export default function App() {
       if (es) es.close();
       setConnected(false);
     };
-  }, [currentProjectId, loadProjectDetail, loadThreadDetail, loadThreadDiff]);
+  }, [currentProjectId, loadProjectDetail, loadThreadDetail, loadThreadDiff, loadNodes]);
 
   // Ticking elapsed timer while the butler coordinator is thinking or compiling a report
   useEffect(() => {
@@ -1784,6 +1841,27 @@ export default function App() {
     }
   };
 
+  const handleProjectRootsSaved = useCallback(
+    (projectId: string, roots: Record<string, string>) => {
+      setProjects((prev) => {
+        const next = prev.map((p) => (p.id === projectId ? { ...p, nodeRoots: roots } : p));
+        swrCache.setProjects(next);
+        return next;
+      });
+      setProjectDetail((prev) => {
+        if (!prev || prev.project.id !== projectId) return prev;
+        const next: ProjectDetail = {
+          ...prev,
+          project: { ...prev.project, nodeRoots: roots },
+        };
+        swrCache.setProjectDetail(projectId, next);
+        return next;
+      });
+      void loadProjectDetail(projectId);
+    },
+    [loadProjectDetail],
+  );
+
   const handleDeleteProject = async (proj: Project) => {
     const ok = window.confirm(
       `确定删除项目「${proj.name}」吗？\n\n仅移除工作台内的会话记录、成果文档和记忆，不会删除本地目录（${proj.root}）中的任何文件。`,
@@ -1843,16 +1921,32 @@ export default function App() {
     );
   }
 
+  const activeTarget = getEffectiveThreadTarget(activeThread, nodes, systemStatus);
+  const activeThreadModels = getModelsForTarget(
+    nodes,
+    activeTarget.nodeId,
+    activeTarget.engine,
+    models,
+    systemStatus,
+  );
+  const defaultEngineBase =
+    systemStatus?.provider === 'mock'
+      ? 'Mock ACP'
+      : engineDisplayName(systemStatus?.cliEngine || 'agy');
   const sessionEngineBase =
     systemStatus?.provider === 'mock'
       ? 'Mock ACP'
-      : systemStatus?.cliEngine === 'gemini-cli'
-        ? 'Gemini CLI'
-        : 'Antigravity';
+      : activeTarget.isRemote
+        ? `${activeTarget.nodeName} · ${engineDisplayName(activeTarget.engine)}`
+        : engineDisplayName(activeTarget.engine);
+  const activeDefaultModel =
+    activeTarget.engine === (systemStatus?.cliEngine || 'agy')
+      ? systemStatus?.cliModel || ''
+      : activeThreadModels[0]?.id || '';
   const sessionModelName =
     activeThread?.model && activeThread.model !== 'agy-default'
       ? activeThread.model
-      : systemStatus?.cliModel || '';
+      : activeDefaultModel;
   const sessionEngineWithModel = sessionModelName
     ? `${sessionEngineBase} (${sessionModelName})`
     : sessionEngineBase;
@@ -1861,6 +1955,7 @@ export default function App() {
     currentProject && activeThreadId ? (
       <WorkSessionPane
         projectId={currentProject.id}
+        project={currentProject}
         threadId={activeThreadId}
         threadDetail={threadDetail}
         loadError={threadError}
@@ -1869,6 +1964,9 @@ export default function App() {
         previewPort={previewPort}
         resolvePreviewUrl={resolvePreviewUrl}
         readOnly={isReadOnly}
+        isAdmin={isAdmin}
+        nodes={nodes}
+        systemStatus={systemStatus}
         showActivityTrace={Boolean(systemStatus?.showActivityTrace)}
         loadingActivities={activitiesLoading}
         onLoadMoreActivities={handleLoadMoreActivities}
@@ -1877,7 +1975,7 @@ export default function App() {
         liveFocus={liveFocus[activeThreadId]}
         liveRunHealth={liveRunHealth[activeThreadId]}
         engineLabel={sessionEngineWithModel}
-        enableSlashCommands={!systemStatus || systemStatus.cliEngine === 'agy'}
+        enableSlashCommands={activeTarget.engine === 'agy'}
         expanded={sessionExpanded}
         embedded={true}
         inViewer={inViewer}
@@ -1894,8 +1992,56 @@ export default function App() {
           if (currentProjectId) void loadProjectDetail(currentProjectId);
           void loadThreadDetail(activeThreadId);
         }}
-        models={models}
-        defaultModel={systemStatus?.cliModel || ''}
+        onSwitchTarget={async ({ nodeId, engine }) => {
+          const targetTid = activeThreadId;
+          const prevEngine = activeTarget.engine;
+          const nextModels = getModelsForTarget(nodes, nodeId, engine, models, systemStatus);
+          const curModel = activeThread?.model || '';
+          const shouldResetModel =
+            engine !== prevEngine && Boolean(curModel) && !nextModels.some((m) => m.id === curModel);
+          try {
+            const updated = await api.setThreadTarget(targetTid, {
+              nodeId,
+              engine,
+              ...(shouldResetModel ? { model: '' } : {}),
+            });
+            setThreadDetail((prev) => {
+              if (!prev || prev.thread.id !== targetTid) return prev;
+              const next: ThreadDetail = {
+                ...prev,
+                thread: {
+                  ...prev.thread,
+                  nodeId: updated.nodeId,
+                  engine: updated.engine,
+                  model: updated.model,
+                },
+              };
+              swrCache.setThreadDetail(targetTid, next);
+              return next;
+            });
+            setProjectDetail((prev) => {
+              if (!prev) return prev;
+              const next: ProjectDetail = {
+                ...prev,
+                threads: prev.threads.map((t) =>
+                  t.id === targetTid
+                    ? { ...t, nodeId: updated.nodeId, engine: updated.engine, model: updated.model }
+                    : t,
+                ),
+              };
+              swrCache.setProjectDetail(prev.project.id, next);
+              return next;
+            });
+            const resolved = getEffectiveThreadTarget(updated, nodes, systemStatus);
+            showToast(`已切换本会话目标为 ${resolved.nodeName} · ${resolved.engine}`);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '切换执行节点与引擎失败');
+          }
+        }}
+        onOpenNodeSettings={() => openSettings('nodes')}
+        onOpenProjectRoots={() => openSettings('general')}
+        models={activeThreadModels}
+        defaultModel={activeDefaultModel}
         onSwitchModel={async (modelId) => {
           const targetTid = activeThreadId;
           try {
@@ -1918,12 +2064,12 @@ export default function App() {
               return next;
             });
             if (modelId) {
-              const parts = formatModelParts(modelId, models);
+              const parts = formatModelParts(modelId, activeThreadModels);
               showToast(
                 `已切换本会话模型为 ${parts.family}${parts.tierLabel ? ` (${parts.tierLabel})` : ''}`,
               );
             } else {
-              showToast('已恢复跟随系统默认模型');
+              showToast('已恢复跟随引擎默认模型');
             }
           } catch (err) {
             showToast(err instanceof Error ? err.message : '切换模型失败');
@@ -2017,12 +2163,20 @@ export default function App() {
   const coordComposerHint = `协调管家：${
     systemStatus?.provider === 'agy'
       ? `Antigravity (${systemStatus.coordinatorModel})`
-      : systemStatus?.provider === 'gemini-cli'
-        ? 'Gemini CLI (OAuth)'
-        : systemStatus?.provider === 'gemini'
-          ? `${systemStatus.coordinatorModel} (SDK)`
-          : 'Mock'
-  } · 会话引擎：${systemStatus?.cliEngine === 'agy' ? 'agy acp' : 'gemini --acp'}`;
+      : systemStatus?.provider === 'claude'
+        ? `Claude Code (${systemStatus.coordinatorModel || 'claude'})`
+        : systemStatus?.provider === 'gemini-cli'
+          ? 'Gemini CLI (OAuth)'
+          : systemStatus?.provider === 'gemini'
+            ? `${systemStatus.coordinatorModel} (SDK)`
+            : 'Mock'
+  } · 默认引擎：${
+    systemStatus?.cliEngine === 'claude'
+      ? 'claude -p'
+      : systemStatus?.cliEngine === 'gemini-cli'
+        ? 'gemini --acp'
+        : 'agy acp'
+  }`;
 
   const handleSendCoordinatorMessage = async (content: string, attIds: string[]) => {
     if (!currentProject) return;
@@ -2094,6 +2248,8 @@ export default function App() {
               threadMap={threadMap}
               activeThreadId={activeThreadId}
               sourceThread={viewerSourceThread}
+              nodes={nodes}
+              systemStatus={systemStatus}
               coordStatus={coordStatus}
               coordElapsed={coordElapsed}
               liveCoordText={liveCoordText}
@@ -2214,8 +2370,10 @@ export default function App() {
         pulse={projectDetail.pulse}
         artifacts={projectDetail.artifacts || []}
         webPages={projectDetail.webPages || []}
-        autopilots={projectDetail.autopilots || (currentProject.id === 'prj_studio_hq' ? studioOverview?.autopilots || [] : [])}
         studioOverview={studioOverview}
+        nodes={nodes}
+        systemStatus={systemStatus}
+        models={models}
         activeThreadId={activeThreadId}
         activeTab={rightTab}
         expanded={sessionExpanded}
@@ -2238,6 +2396,10 @@ export default function App() {
           }, 0);
         }}
         onSelectThread={(id) => openSession(id)}
+        onThreadCreated={(th) => {
+          void loadProjectDetail(currentProject.id);
+          openSession(th.id);
+        }}
         onPrefetchThread={(id) => swrCache.prefetchThread(id)}
         onBackToList={closeSession}
         onToggleExpand={() => setSessionExpanded((v) => !v)}
@@ -2255,10 +2417,8 @@ export default function App() {
           void loadProjectDetail(p.id);
           void loadStudio();
         }}
-        onRefreshAutopilots={() => {
-          void loadProjectDetail(currentProject.id);
-          void loadStudio();
-        }}
+        onOpenNodeSettings={() => openSettings('nodes')}
+        onOpenProjectRoots={() => openSettings('general')}
         onToast={showToast}
         sessionPane={sessionPaneNode}
       />
@@ -2270,6 +2430,7 @@ export default function App() {
         projects={projects}
         currentProject={currentProject}
         studioOverview={studioOverview}
+        nodes={nodes}
         connected={connected}
         systemStatus={systemStatus}
         authStatus={authStatus}
@@ -2280,7 +2441,7 @@ export default function App() {
         onNewProject={() => setModal('new-project')}
         onDeleteProject={(p) => void handleDeleteProject(p)}
         onOpenLibrary={() => setModal('library')}
-        onOpenSettings={() => setModal('settings')}
+        onOpenSettings={(tab) => openSettings(tab || 'engine')}
         onOpenTeam={() => setModal('team')}
         soundEnabled={soundEnabled}
         onOpenSound={() => setModal('sound')}
@@ -2306,7 +2467,7 @@ export default function App() {
               {isAdmin ? (
                 <button
                   type="button"
-                  onClick={() => setModal('settings')}
+                  onClick={() => openSettings('engine')}
                   className="w-8 h-8 rounded-[6px] flex items-center justify-center text-[#98a2b3] hover:bg-[#171c23]"
                 >
                   <Settings className="w-4 h-4" />
@@ -2336,10 +2497,10 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setModal('settings')}
+                      onClick={() => openSettings('engine')}
                       className="px-3.5 py-2 rounded-[7px] text-[12.5px] bg-[#171c23] border border-[#232a34] hover:border-[#8b95a6] text-[#e6eaf0] cursor-pointer"
                     >
-                      引擎设置
+                      引擎与节点设置
                     </button>
                   </div>
                 )}
@@ -2405,8 +2566,8 @@ export default function App() {
                   {isAdmin && (
                     <button
                       type="button"
-                      onClick={() => setModal('settings')}
-                      title="项目与模型设置"
+                      onClick={() => openSettings('engine')}
+                      title="引擎、节点、模型与项目设置"
                       className="w-[26px] h-[26px] rounded-[6px] flex items-center justify-center text-[#8b95a6] hover:text-[#e6eaf0] hover:bg-[#171c23] cursor-pointer"
                     >
                       <Settings className="w-3.5 h-3.5" />
@@ -2476,7 +2637,7 @@ export default function App() {
                           ? '该项目尚未产生协调对话记录。你可以点击右侧「讨论串」或「上下文」浏览已有记录、文档与网页预览。'
                           : currentProject.kind === 'studio' || currentProject.id === 'prj_studio_hq'
                             ? '这里是工作室总控（Studio HQ）。你可以让我一眼盘点全部游戏进度、克隆已有项目底座初始化新游戏，或提炼/维护供全工作室共享的全局公共记忆。'
-                            : `直接告诉我你想做什么。我会像贴身管家一样把具体开发与调研安排给右侧的 ${sessionEngineBase} 讨论串，做完或需要你拍板时第一时间在这里向你汇报；点击任意讨论串名字即可在右侧查看细节。`}
+                            : `直接告诉我你想做什么。我会像贴身管家一样把具体开发与调研安排给右侧的 ${defaultEngineBase} 讨论串（也可指定任意在线远程节点与引擎），做完或需要你拍板时第一时间在这里向你汇报；点击任意讨论串名字即可在右侧查看细节。`}
                       </p>
                       {!isReadOnly && (
                         <div className="flex flex-wrap gap-2">
@@ -2548,6 +2709,9 @@ export default function App() {
                               readOnly={isReadOnly}
                               threads={projectDetail.threads}
                               artifacts={projectDetail.artifacts}
+                              nodes={nodes}
+                              systemStatus={systemStatus}
+                              project={currentProject}
                               onOpen={(id) => openSession(id)}
                               onOpenFile={(p) => void handleOpenFile(p)}
                               onOpenUrl={handleOpenUrl}
@@ -2714,11 +2878,13 @@ export default function App() {
       {/* Modals */}
       {modal === 'new-project' && isAdmin && (
         <ProjectModal
+          nodes={nodes}
           onClose={() => setModal(null)}
           onSaved={(p) => {
             showToast(`已创建项目「${p.name}」`);
             void loadProjects(p.id);
           }}
+          onRootsSaved={handleProjectRootsSaved}
         />
       )}
       {modal === 'library' && currentProject && (
@@ -2734,12 +2900,16 @@ export default function App() {
       {modal === 'settings' && isAdmin && (
         <SettingsModal
           project={currentProject}
+          initialTab={settingsTab}
           initialStatus={systemStatus ?? null}
           initialModels={models}
+          nodes={nodes}
           onModelsLoaded={persistModels}
+          onNodesChanged={(next) => setNodes(sortNodes(next))}
           onClose={() => setModal(null)}
           onUpdated={() => {
             void refreshSystem();
+            void loadNodes();
             void refreshAuth();
             if (activeThreadId) void loadThreadDetail(activeThreadId);
           }}
@@ -2747,6 +2917,7 @@ export default function App() {
             void loadProjects();
             void loadProjectDetail(p.id);
           }}
+          onProjectRootsSaved={handleProjectRootsSaved}
           onDeleteProject={(p) => void handleDeleteProject(p)}
           onOpenMemory={(path, edit) => void handleOpenMemory(path, Boolean(edit))}
           onOpenMemoryIndex={handleOpenMemoryIndex}

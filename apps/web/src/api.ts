@@ -5,7 +5,6 @@ import type {
   Attachment,
   AuthStatus,
   AuthUser,
-  Autopilot,
   DocInfo,
   Invite,
   InviteProjectGrant,
@@ -14,6 +13,7 @@ import type {
   MemoryStats,
   Message,
   ModelOption,
+  NodeInfo,
   Project,
   ProjectDetail,
   ProjectMember,
@@ -146,7 +146,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(msg);
   }
-  return res.json() as Promise<T>;
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
 }
 
 export const api = {
@@ -208,33 +211,34 @@ export const api = {
   listGlobalMemories: () => request<Memory[]>('/api/global/memories'),
   getGlobalMemoryStats: () => request<MemoryStats>('/api/global/memories/stats'),
 
-  listAutopilots: (projectId?: string) =>
-    request<Autopilot[]>(projectId ? `/api/autopilots?projectId=${encodeURIComponent(projectId)}` : '/api/autopilots'),
-  startAutopilot: (
-    projectId: string,
-    body: {
-      title?: string;
-      goal: string;
-      reviewPrompt?: string;
-      durationHours?: number;
-      durationMinutes?: number;
-      maxRounds?: number;
-      reviewEvery?: number;
-      model?: string;
-    },
-  ) =>
-    request<Autopilot>(`/api/projects/${projectId}/autopilots`, {
+  // Nodes & Multi-Machine Roots
+  listNodes: () => request<NodeInfo[]>('/api/nodes'),
+  createNode: (input: { name: string; defaultEngine?: string }) =>
+    request<{ node: NodeInfo; token: string }>('/api/nodes', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify(input),
     }),
-  updateAutopilot: (id: string, body: { goal?: string; reviewPrompt?: string; extendMinutes?: number }) =>
-    request<Autopilot>(`/api/autopilots/${id}`, {
+  updateNode: (id: string, input: { name?: string; defaultEngine?: string }) =>
+    request<NodeInfo>(`/api/nodes/${encodeURIComponent(id)}`, {
       method: 'PATCH',
-      body: JSON.stringify(body),
+      body: JSON.stringify(input),
     }),
-  pauseAutopilot: (id: string) => request<Autopilot>(`/api/autopilots/${id}/pause`, { method: 'POST' }),
-  resumeAutopilot: (id: string) => request<Autopilot>(`/api/autopilots/${id}/resume`, { method: 'POST' }),
-  stopAutopilot: (id: string) => request<Autopilot>(`/api/autopilots/${id}/stop`, { method: 'POST' }),
+  deleteNode: async (id: string): Promise<void> => {
+    await request<{ ok?: boolean } | void>(`/api/nodes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  rotateNodeToken: (id: string) =>
+    request<{ node: NodeInfo; token: string }>(`/api/nodes/${encodeURIComponent(id)}/rotate-token`, {
+      method: 'POST',
+    }),
+  getProjectNodeRoots: (projectId: string) =>
+    request<Record<string, string>>(`/api/projects/${encodeURIComponent(projectId)}/node-roots`),
+  setProjectNodeRoot: (projectId: string, nodeId: string, rootPath: string) =>
+    request<Record<string, string>>(`/api/projects/${encodeURIComponent(projectId)}/node-roots`, {
+      method: 'PUT',
+      body: JSON.stringify({ nodeId, rootPath }),
+    }),
 
   listProjects: () => request<Project[]>('/api/projects'),
   createProject: (body: {
@@ -260,7 +264,16 @@ export const api = {
 
   createThread: (
     projectId: string,
-    body: { title?: string; task: string; mode?: string; model?: string; isolated?: boolean; attachmentIds?: string[] },
+    body: {
+      title?: string;
+      task: string;
+      mode?: string;
+      nodeId?: string;
+      engine?: string;
+      model?: string;
+      isolated?: boolean;
+      attachmentIds?: string[];
+    },
   ) => request<Thread>(`/api/projects/${projectId}/threads`, { method: 'POST', body: JSON.stringify(body) }),
 
   getThread: (id: string) => request<ThreadDetail>(`/api/threads/${encodeURIComponent(id)}`),
@@ -307,6 +320,14 @@ export const api = {
     request<Thread>(`/api/threads/${threadId}/mode`, { method: 'POST', body: JSON.stringify({ mode }) }),
   setThreadModel: (threadId: string, model: string) =>
     request<Thread>(`/api/threads/${threadId}/model`, { method: 'POST', body: JSON.stringify({ model }) }),
+  setThreadTarget: (
+    threadId: string,
+    input: { nodeId?: string; engine?: string; model?: string },
+  ) =>
+    request<Thread>(`/api/threads/${encodeURIComponent(threadId)}/target`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 
   chooseDecision: (decisionId: string, optionId: string) =>
     request(`/api/decisions/${decisionId}/choose`, { method: 'POST', body: JSON.stringify({ optionId }) }),

@@ -109,7 +109,9 @@ func withGzip(next http.Handler) http.Handler {
 		if r.Method == http.MethodHead ||
 			r.Header.Get("Range") != "" ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
-			strings.HasSuffix(r.URL.Path, "/stream") {
+			strings.HasSuffix(r.URL.Path, "/stream") ||
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			r.URL.Path == "/api/nodes/ws" {
 			next.ServeHTTP(w, r)
 			return
 		}
