@@ -1748,6 +1748,29 @@ func isActiveArtifactContentType(ct string) bool {
 		strings.Contains(low, "javascript")
 }
 
+func (s *Server) resolveArtifactVersion(r *http.Request, a domain.Artifact) (domain.ArtifactVersion, error) {
+	vNum := a.CurrentVersion
+	if raw := strings.TrimSpace(r.URL.Query().Get("v")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			vNum = parsed
+		}
+	}
+	return s.store.ArtifactVersion(r.Context(), a.ID, vNum)
+}
+
+func artifactServeMeta(a domain.Artifact, ver domain.ArtifactVersion, info os.FileInfo) (etag string, modTime time.Time) {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s:%d", a.ID, ver.Version, ver.BlobRef, info.Size())))
+	etag = `"` + hex.EncodeToString(sum[:12]) + `"`
+	modTime = ver.CreatedAt
+	if modTime.IsZero() {
+		modTime = a.UpdatedAt
+	}
+	if modTime.IsZero() {
+		modTime = info.ModTime()
+	}
+	return etag, modTime
+}
+
 func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	a, err := s.store.GetArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -1758,7 +1781,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无权访问该项目", http.StatusForbidden)
 		return
 	}
-	ver, err := s.store.ArtifactVersion(r.Context(), a.ID, a.CurrentVersion)
+	ver, err := s.resolveArtifactVersion(r, a)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -1777,9 +1800,12 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	// Always isolate preview in an opaque sandbox origin (without allow-same-origin) so even direct
 	// top-level navigation cannot read AGU session cookies, localStorage, or call authenticated APIs.
+	etag, modTime := artifactServeMeta(a, ver, info)
 	w.Header().Set("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-modals allow-pointer-lock; default-src * data: blob: 'unsafe-inline' 'unsafe-eval'")
 	w.Header().Set("Content-Type", artifactContentType(a.Kind, a.Name, ver.BlobRef))
-	http.ServeContent(w, r, a.Name, info.ModTime(), f)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	http.ServeContent(w, r, a.Name, modTime, f)
 }
 
 func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
@@ -1792,7 +1818,7 @@ func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无权访问该项目", http.StatusForbidden)
 		return
 	}
-	ver, err := s.store.ArtifactVersion(r.Context(), a.ID, a.CurrentVersion)
+	ver, err := s.resolveArtifactVersion(r, a)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -1813,8 +1839,10 @@ func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
 	if a.Kind == "file" && isActiveArtifactContentType(ct) {
 		ct = "application/octet-stream"
 	}
+	etag, modTime := artifactServeMeta(a, ver, info)
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
 	forceDownload := r.URL.Query().Get("download") == "1"
 	if isActiveArtifactContentType(ct) {
 		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
@@ -1831,7 +1859,7 @@ func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fname}))
 	}
-	http.ServeContent(w, r, a.Name, info.ModTime(), f)
+	http.ServeContent(w, r, a.Name, modTime, f)
 }
 
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {

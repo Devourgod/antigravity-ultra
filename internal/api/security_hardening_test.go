@@ -300,3 +300,103 @@ func TestLoopbackInternalTokenWorksInMultiUserModeAndPasswordRevokesSessions(t *
 		t.Fatal("expected old session to be revoked after password change")
 	}
 }
+
+func TestArtifactPreviewRollbackDoesNotReturnStale304(t *testing.T) {
+	srv, store, rt, cfg, p, th := newSecurityTestEnv(t)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	// Publish v1 and backdate its content-addressed blob file on disk to simulate an older version.
+	if _, err := rt.PublishArtifact(ctx, th.ID, "html", "demo.html", "<!doctype html><h1>VERSION-1</h1>"); err != nil {
+		t.Fatalf("publish v1: %v", err)
+	}
+	arts, err := store.ListArtifacts(ctx, p.ID)
+	if err != nil || len(arts) == 0 {
+		t.Fatalf("list artifacts: %v", err)
+	}
+	artID := arts[0].ID
+	v1, err := store.ArtifactVersion(ctx, artID, 1)
+	if err != nil {
+		t.Fatalf("get v1: %v", err)
+	}
+	v1Path := filepath.Join(cfg.Server.ArtifactDir, filepath.FromSlash(v1.BlobRef))
+	oldTime := time.Now().Add(-3 * time.Hour).UTC().Truncate(time.Second)
+	if err := os.Chtimes(v1Path, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes v1 blob: %v", err)
+	}
+
+	// Publish v2 (newer content, newer mtime) and fetch /preview as a browser would.
+	if _, err := rt.PublishArtifact(ctx, th.ID, "html", "demo.html", "<!doctype html><h1>VERSION-2</h1>"); err != nil {
+		t.Fatalf("publish v2: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/preview", nil)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "VERSION-2") {
+		t.Fatalf("expected v2 body, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	v2LM := rec2.Header().Get("Last-Modified")
+	v2ETag := rec2.Header().Get("ETag")
+	if v2ETag == "" {
+		t.Fatal("expected strong ETag on /preview")
+	}
+	if !strings.Contains(rec2.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("expected no-cache on /preview, got %q", rec2.Header().Get("Cache-Control"))
+	}
+
+	// Ensure v3's created_at advances past v2's HTTP-date second boundary before rolling back to v1 content.
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := rt.PublishArtifact(ctx, th.ID, "html", "demo.html", "<!doctype html><h1>VERSION-1</h1>"); err != nil {
+		t.Fatalf("publish v3 rollback: %v", err)
+	}
+
+	// Browser revalidating with v2's If-Modified-Since only (legacy cache) MUST receive 200 VERSION-1, NOT 304!
+	reqIMS := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/preview", nil)
+	reqIMS.Header.Set("If-Modified-Since", v2LM)
+	recIMS := httptest.NewRecorder()
+	h.ServeHTTP(recIMS, reqIMS)
+	if recIMS.Code != http.StatusOK || !strings.Contains(recIMS.Body.String(), "VERSION-1") {
+		t.Fatalf("expected 200 VERSION-1 on rollback with If-Modified-Since=%q, got %d: %s", v2LM, recIMS.Code, recIMS.Body.String())
+	}
+
+	// Browser revalidating with v2's ETag + If-Modified-Since MUST also receive 200 VERSION-1.
+	reqBoth := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/preview", nil)
+	reqBoth.Header.Set("If-None-Match", v2ETag)
+	reqBoth.Header.Set("If-Modified-Since", v2LM)
+	recBoth := httptest.NewRecorder()
+	h.ServeHTTP(recBoth, reqBoth)
+	if recBoth.Code != http.StatusOK || !strings.Contains(recBoth.Body.String(), "VERSION-1") {
+		t.Fatalf("expected 200 VERSION-1 on rollback with ETag, got %d", recBoth.Code)
+	}
+	v3ETag := recBoth.Header().Get("ETag")
+	if v3ETag == "" || v3ETag == v2ETag {
+		t.Fatalf("expected distinct v3 ETag, got %q vs %q", v3ETag, v2ETag)
+	}
+
+	// Matching v3 ETag returns 304 Not Modified.
+	req304 := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/preview", nil)
+	req304.Header.Set("If-None-Match", v3ETag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching v3 ETag, got %d", rec304.Code)
+	}
+
+	// Explicit ?v=2 returns v2 content; /raw uses private, no-cache and returns v3 on rollback.
+	reqV2 := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/preview?v=2", nil)
+	recV2 := httptest.NewRecorder()
+	h.ServeHTTP(recV2, reqV2)
+	if recV2.Code != http.StatusOK || !strings.Contains(recV2.Body.String(), "VERSION-2") {
+		t.Fatalf("expected 200 VERSION-2 for ?v=2, got %d", recV2.Code)
+	}
+	reqRaw := httptest.NewRequest(http.MethodGet, "/api/artifacts/"+artID+"/raw", nil)
+	reqRaw.Header.Set("If-Modified-Since", v2LM)
+	recRaw := httptest.NewRecorder()
+	h.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusOK || !strings.Contains(recRaw.Body.String(), "VERSION-1") {
+		t.Fatalf("expected 200 VERSION-1 on /raw rollback, got %d", recRaw.Code)
+	}
+	if !strings.Contains(recRaw.Header().Get("Cache-Control"), "no-cache") {
+		t.Fatalf("expected no-cache on /raw, got %q", recRaw.Header().Get("Cache-Control"))
+	}
+}
