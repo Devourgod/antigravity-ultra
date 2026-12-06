@@ -58,6 +58,7 @@ type TurnRequest struct {
 	ThreadID         string            `json:"threadId,omitempty"`
 	TurnID           string            `json:"turnId,omitempty"`
 	WorkDir          string            `json:"workDir"`
+	AutoCreateDir    bool              `json:"autoCreateDir,omitempty"`
 	Engine           string            `json:"engine"`
 	Binary           string            `json:"binary,omitempty"`
 	Model            string            `json:"model,omitempty"`

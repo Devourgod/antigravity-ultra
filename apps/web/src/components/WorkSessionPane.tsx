@@ -391,7 +391,7 @@ export function WorkSessionPane({
     project &&
     project.kind !== 'studio' &&
     project.id !== 'prj_studio_hq' &&
-    !isProjectRootMapped(project, resolvedTarget.nodeId);
+    !isProjectRootMapped(project, resolvedTarget.nodeId, nodes);
 
   return (
     <section

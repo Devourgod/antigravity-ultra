@@ -102,7 +102,7 @@ func (r *Runtime) handleNodeHello(info nodes.OnlineNodeInfo) {
 			enginesJSON = string(b)
 		}
 	}
-	if err := r.store.UpdateNodeRuntime(r.ctx, info.NodeID, info.OS, info.Arch, info.Hostname, enginesJSON, info.DefaultEngine); err != nil {
+	if err := r.store.UpdateNodeRuntime(r.ctx, info.NodeID, info.OS, info.Arch, info.Hostname, enginesJSON, info.DefaultEngine, info.WorkspaceRoot); err != nil {
 		log.Printf("persist node hello %s: %v", info.NodeID, err)
 	}
 	if len(info.ProjectRoots) > 0 {
@@ -384,6 +384,7 @@ func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) 
 		Hostname:      n.Hostname,
 		Engines:       []domain.EngineStatus{},
 		DefaultEngine: n.DefaultEngine,
+		WorkspaceRoot: strings.TrimSpace(n.WorkspaceRoot),
 		RunningTurns:  0,
 		LastSeenAt:    n.LastSeenAt,
 		CreatedAt:     &created,
@@ -416,6 +417,9 @@ func (r *Runtime) MergeRemoteNodeInfo(n domain.Node, includeResolvedPaths bool) 
 			}
 			if info.DefaultEngine == "" && live.DefaultEngine != "" {
 				info.DefaultEngine = live.DefaultEngine
+			}
+			if info.WorkspaceRoot == "" && strings.TrimSpace(live.WorkspaceRoot) != "" {
+				info.WorkspaceRoot = strings.TrimSpace(live.WorkspaceRoot)
 			}
 		}
 	}
@@ -506,6 +510,123 @@ func (r *Runtime) ResolveNodeAndEngine(ctx context.Context, t domain.Thread) (no
 		}
 	}
 	return nodeID, nodeName, executor.NormalizeEngine(engine)
+}
+
+func sanitizeDirSegment(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			continue
+		case r == '<' || r == '>' || r == ':' || r == '"' || r == '/' || r == '\\' || r == '|' || r == '?' || r == '*':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	cleaned := strings.Trim(strings.TrimSpace(b.String()), ".")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
+}
+
+func baseSegmentCrossOS(rawPath string) string {
+	s := strings.TrimSpace(rawPath)
+	s = strings.TrimRight(s, `/\`)
+	if s == "" {
+		return ""
+	}
+	// Reject bare Windows drive like "C:" or "D:".
+	if len(s) == 2 && s[1] == ':' {
+		return ""
+	}
+	idxSlash := strings.LastIndexByte(s, '/')
+	idxBack := strings.LastIndexByte(s, '\\')
+	idx := idxSlash
+	if idxBack > idx {
+		idx = idxBack
+	}
+	if idx >= 0 {
+		s = s[idx+1:]
+	}
+	return s
+}
+
+// ProjectFolderName returns a clean, cross-OS-safe directory name for a project when
+// deriving its subdirectory under a remote node's default workspace root.
+// It prefers the Hub root folder's basename (e.g. "F:\AI\YMXC" -> "YMXC") and falls
+// back to the sanitized project name or project ID.
+func ProjectFolderName(project domain.Project) string {
+	if base := sanitizeDirSegment(baseSegmentCrossOS(project.Root)); base != "" {
+		return base
+	}
+	if name := sanitizeDirSegment(project.Name); name != "" {
+		return name
+	}
+	return sanitizeDirSegment(project.ID)
+}
+
+// DeriveNodeProjectDir joins a remote node's workspaceRoot with the project's folder name
+// using the path separator appropriate for targetOS.
+func DeriveNodeProjectDir(project domain.Project, workspaceRoot, targetOS string) string {
+	base := strings.TrimSpace(workspaceRoot)
+	if base == "" {
+		return ""
+	}
+	folder := ProjectFolderName(project)
+	if folder == "" {
+		return ""
+	}
+	isWin := strings.EqualFold(strings.TrimSpace(targetOS), "windows") ||
+		(strings.TrimSpace(targetOS) == "" && strings.Contains(base, `\`))
+	if isWin {
+		trimmed := strings.TrimRight(base, `/\`)
+		if trimmed == "" {
+			return `\` + folder
+		}
+		return trimmed + `\` + folder
+	}
+	trimmed := strings.TrimRight(base, `/\`)
+	if trimmed == "" {
+		return "/" + folder
+	}
+	return trimmed + "/" + folder
+}
+
+// ResolveProjectDirForNode returns the working directory for a project on nodeID.
+// For remote nodes, an explicit entry in project_node_roots takes precedence; otherwise
+// if the node has a configured WorkspaceRoot, a project subdirectory path is derived
+// and autoDerived=true signals the remote agent to create it on demand.
+func (r *Runtime) ResolveProjectDirForNode(ctx context.Context, project domain.Project, nodeID string) (dir string, autoDerived bool) {
+	if nodeID == "" || nodeID == domain.LocalNodeID {
+		return project.Root, false
+	}
+	if rootPath, _, _ := r.store.ProjectNodeRoot(ctx, project.ID, nodeID); strings.TrimSpace(rootPath) != "" {
+		return strings.TrimSpace(rootPath), false
+	}
+	var wsRoot, targetOS string
+	if n, err := r.store.GetNode(ctx, nodeID); err == nil {
+		info := r.MergeRemoteNodeInfo(n, false)
+		wsRoot = info.WorkspaceRoot
+		targetOS = info.OS
+	} else if r.nodeHub != nil {
+		if live, ok := r.nodeHub.GetOnline(nodeID); ok {
+			wsRoot = live.WorkspaceRoot
+			targetOS = live.OS
+		}
+	}
+	if strings.TrimSpace(wsRoot) != "" {
+		if derived := DeriveNodeProjectDir(project, wsRoot, targetOS); derived != "" {
+			return derived, true
+		}
+	}
+	return "", false
 }
 
 func (r *Runtime) SystemStatus() SystemStatus {

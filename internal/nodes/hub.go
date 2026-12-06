@@ -38,6 +38,7 @@ type OnlineNodeInfo struct {
 	Version       string                  `json:"version,omitempty"`
 	Engines       []executor.EngineStatus `json:"engines,omitempty"`
 	DefaultEngine string                  `json:"defaultEngine,omitempty"`
+	WorkspaceRoot string                  `json:"workspaceRoot,omitempty"`
 	ProjectRoots  map[string]string       `json:"projectRoots,omitempty"`
 	RunningTurns  int                     `json:"runningTurns"`
 	ConnectedAt   time.Time               `json:"connectedAt"`
@@ -395,6 +396,7 @@ func (h *Hub) handleEnvelope(nc *nodeConn, env Envelope) {
 			nc.info.DefaultEngine = ""
 		}
 		nc.info.Engines = append([]executor.EngineStatus(nil), hello.Engines...)
+		nc.info.WorkspaceRoot = strings.TrimSpace(hello.WorkspaceRoot)
 		if len(hello.ProjectRoots) > 0 {
 			roots := make(map[string]string, len(hello.ProjectRoots))
 			for k, v := range hello.ProjectRoots {

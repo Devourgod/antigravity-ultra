@@ -350,12 +350,9 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 
 	nodeID, nodeName, effectiveEngine := r.ResolveNodeAndEngine(ctx, t)
 
-	// Resolve working directory: local hub uses project.Root; remote nodes use project_node_roots.
-	dir := project.Root
-	if nodeID != domain.LocalNodeID {
-		rootPath, _, _ := r.store.ProjectNodeRoot(ctx, project.ID, nodeID)
-		dir = strings.TrimSpace(rootPath)
-	}
+	// Resolve working directory: local hub uses project.Root; remote nodes use explicit
+	// project_node_roots or auto-derived subdirectory under the node's WorkspaceRoot.
+	dir, autoCreateDir := r.ResolveProjectDirForNode(ctx, project, nodeID)
 	if t.ExecMode != "direct" || t.WorkspaceRef != "" {
 		_ = r.store.SetExecMode(ctx, t.ID, "direct")
 		_ = r.store.SetWorkspaceRef(ctx, t.ID, "")
@@ -438,7 +435,7 @@ func (r *Runtime) runSession(ctx context.Context, threadID string, interrupted b
 		}
 	} else {
 		var res acpTurnResult
-		res, runErr = r.runRealACPTurn(runCtx, t, turn, project, dir, nodeID, nodeName, effectiveEngine, run, interrupted, isRecovered)
+		res, runErr = r.runRealACPTurn(runCtx, t, turn, project, dir, autoCreateDir, nodeID, nodeName, effectiveEngine, run, interrupted, isRecovered)
 		finalText = res.FinalText
 		finalSegMs = res.FinalSegmentMs
 		lastFlushedText = res.LastFlushedText
@@ -629,12 +626,12 @@ func (s *turnSegmentBuffer) BuildResult(usageIn, usageOut int) acpTurnResult {
 	}
 }
 
-func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn domain.Turn, project domain.Project, dir, nodeID, nodeName, effectiveEngine string, run *activeSessionRun, interrupted bool, recovered bool) (acpTurnResult, error) {
+func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn domain.Turn, project domain.Project, dir string, autoCreateDir bool, nodeID, nodeName, effectiveEngine string, run *activeSessionRun, interrupted bool, recovered bool) (acpTurnResult, error) {
 	cfg := r.Config()
 	isRemote := nodeID != domain.LocalNodeID
 	if isRemote {
 		if strings.TrimSpace(dir) == "" {
-			return acpTurnResult{}, fmt.Errorf("项目「%s」尚未配置远程节点「%s」的本地代码目录，请先在项目设置「多机目录映射」中配置该机器上的项目路径（或启动 agu agent 时传 --root %s=<本地路径>）", project.Name, nodeName, project.ID)
+			return acpTurnResult{}, fmt.Errorf("项目「%s」尚未配置远程节点「%s」的本地代码目录，请先在项目设置「多机目录映射」中配置路径，或在「设置 -> 节点管理」为该节点填写默认工作区总目录（启动 agu agent 时也可传 --workspace <总目录> 或 --root %s=<本地路径>）", project.Name, nodeName, project.ID)
 		}
 		if r.nodeHub == nil || !r.nodeHub.IsOnline(nodeID) {
 			return acpTurnResult{}, fmt.Errorf("远程节点「%s」当前离线，请确认该电脑已运行 agu agent 并保持连接", nodeName)
@@ -694,6 +691,7 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 		ThreadID:         t.ID,
 		TurnID:           turn.ID,
 		WorkDir:          dir,
+		AutoCreateDir:    autoCreateDir,
 		Engine:           effectiveEngine,
 		Model:            desiredModel,
 		Mode:             t.Mode,
@@ -1121,6 +1119,9 @@ func (r *Runtime) buildSessionSystemContext(ctx context.Context, t domain.Thread
 	}
 	if nodeID != domain.LocalNodeID {
 		fmt.Fprintf(&b, "\n【多机远程协作 Git 规范】\n1. 你当前运行在远程执行节点「%s」的本地代码副本（目录：%s）。动工前请先 `git fetch origin` 并基于最新 `origin/main` 创建独立功能分支，避免与主节点或其他机器冲突。\n2. 完成后做好本地验证与 commit，在汇报与记忆中统一使用仓库内相对路径（不依赖单机绝对路径），并明确写清所在分支名、提交/推送与 PR/合并状态。\n", nodeName, dir)
+		if originURL := gitOriginURL(project.Root); originURL != "" {
+			fmt.Fprintf(&b, "3. 该项目在主控上的 Git 远端地址为：%s（若本机工作目录目前为空且需要拉取源码，可按需在该目录执行 git clone）。\n", originURL)
+		}
 	}
 	if project.ID == domain.StudioProjectID {
 		if portfolio := r.buildStudioPortfolioSummary(ctx); portfolio != "" {

@@ -380,6 +380,7 @@ type Node struct {
 	Hostname      string     `json:"hostname,omitempty"`
 	EnginesJSON   string     `json:"-"`
 	DefaultEngine string     `json:"defaultEngine"`
+	WorkspaceRoot string     `json:"workspaceRoot,omitempty"`
 	LastSeenAt    *time.Time `json:"lastSeenAt,omitempty"`
 	CreatedAt     time.Time  `json:"createdAt"`
 }
@@ -396,6 +397,7 @@ type NodeInfo struct {
 	Hostname      string         `json:"hostname,omitempty"`
 	Engines       []EngineStatus `json:"engines"`
 	DefaultEngine string         `json:"defaultEngine"`
+	WorkspaceRoot string         `json:"workspaceRoot,omitempty"`
 	RunningTurns  int            `json:"runningTurns"`
 	LastSeenAt    *time.Time     `json:"lastSeenAt,omitempty"`
 	CreatedAt     *time.Time     `json:"createdAt,omitempty"`

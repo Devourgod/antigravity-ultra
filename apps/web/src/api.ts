@@ -213,12 +213,12 @@ export const api = {
 
   // Nodes & Multi-Machine Roots
   listNodes: () => request<NodeInfo[]>('/api/nodes'),
-  createNode: (input: { name: string; defaultEngine?: string }) =>
+  createNode: (input: { name: string; defaultEngine?: string; workspaceRoot?: string }) =>
     request<{ node: NodeInfo; token: string }>('/api/nodes', {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  updateNode: (id: string, input: { name?: string; defaultEngine?: string }) =>
+  updateNode: (id: string, input: { name?: string; defaultEngine?: string; workspaceRoot?: string }) =>
     request<NodeInfo>(`/api/nodes/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(input),

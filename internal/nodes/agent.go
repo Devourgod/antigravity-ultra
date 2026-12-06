@@ -38,6 +38,7 @@ type AgentConfig struct {
 	Token           string
 	Name            string
 	DefaultEngine   string
+	WorkspaceRoot   string
 	AgyBin          string
 	ClaudeBin       string
 	GeminiBin       string
@@ -340,6 +341,7 @@ func runAgentOnce(
 		Version:       cfg.Version,
 		Engines:       engines,
 		DefaultEngine: defaultEngine,
+		WorkspaceRoot: strings.TrimSpace(cfg.WorkspaceRoot),
 		ProjectRoots:  rootsCopy,
 	}
 	if err := sess.sendEnvelope(MsgHello, "", newRandomID("hello"), hello); err != nil {
@@ -469,6 +471,37 @@ func (s *agentSession) handleTurnStart(sessCtx context.Context, payload TurnStar
 		delete(s.activeTurns, turnID)
 		s.turnsMu.Unlock()
 	}()
+
+	// Ensure working directory exists on this node when auto-derived from WorkspaceRoot.
+	if workDir := strings.TrimSpace(req.WorkDir); workDir != "" {
+		if req.AutoCreateDir {
+			if info, statErr := os.Stat(workDir); statErr != nil {
+				if os.IsNotExist(statErr) {
+					if mkErr := os.MkdirAll(workDir, 0o755); mkErr != nil {
+						s.sendTurnError(turnID, fmt.Errorf("自动创建项目工作目录 %s 失败: %w", workDir, mkErr), false)
+						return
+					}
+					s.logf("[agu-agent] 自动创建项目工作目录: %s", workDir)
+				} else {
+					s.sendTurnError(turnID, fmt.Errorf("无法访问远程工作目录 %s: %w", workDir, statErr), false)
+					return
+				}
+			} else if !info.IsDir() {
+				s.sendTurnError(turnID, fmt.Errorf("远程工作路径不是目录: %s", workDir), false)
+				return
+			}
+		} else if s.cfg.Runner == nil {
+			if info, statErr := os.Stat(workDir); statErr != nil {
+				if os.IsNotExist(statErr) {
+					s.sendTurnError(turnID, fmt.Errorf("远程工作目录不存在: %s（请先创建该目录，或在节点设置中配置默认总目录以自动创建）", workDir), false)
+					return
+				}
+			} else if !info.IsDir() {
+				s.sendTurnError(turnID, fmt.Errorf("远程工作路径不是目录: %s", workDir), false)
+				return
+			}
+		}
+	}
 
 	// Download non-image attachments from Hub into an ephemeral temp dir.
 	var tmpDir string

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -830,5 +831,79 @@ func TestHubPermissionDoesNotBlockConcurrentTurn(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("turn_perm did not complete after releasing permission")
+	}
+}
+
+func TestAgentAutoCreatesWorkDirAndReportsWorkspaceRoot(t *testing.T) {
+	helloCh := make(chan OnlineNodeInfo, 1)
+	hub := NewHub(HubHooks{
+		OnNodeHello: func(info OnlineNodeInfo) {
+			select {
+			case helloCh <- info:
+			default:
+			}
+		},
+	})
+	defer hub.Close()
+
+	nodeID := "node_ws_mkdir"
+	srv := startTestNodeServer(t, hub, nodeID, "WorkspaceWin", "tok_ws", nil)
+
+	wsBase := t.TempDir()
+	targetSubdir := filepath.Join(wsBase, "AutoCreatedProj")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var seenDir string
+	go func() {
+		_ = RunAgent(ctx, AgentConfig{
+			ServerURL:     srv.URL,
+			Token:         "tok_ws",
+			Name:          "WorkspaceWin",
+			WorkspaceRoot: wsBase,
+			Logger:        func(string, ...any) {},
+			DetectEngines: func(context.Context, string, string, string) []executor.EngineStatus {
+				return []executor.EngineStatus{{Engine: executor.EngineAgy, Available: true}}
+			},
+			Runner: func(ctx context.Context, req executor.TurnRequest, cb executor.Callbacks) (executor.TurnResult, error) {
+				seenDir = req.WorkDir
+				st, err := os.Stat(req.WorkDir)
+				if err != nil || !st.IsDir() {
+					return executor.TurnResult{}, errors.New("expected WorkDir to exist as directory")
+				}
+				return executor.TurnResult{FinalText: "created_ok"}, nil
+			},
+		})
+	}()
+
+	select {
+	case info := <-helloCh:
+		if info.WorkspaceRoot != wsBase {
+			t.Fatalf("expected WorkspaceRoot=%q in hello, got %q", wsBase, info.WorkspaceRoot)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for hello")
+	}
+
+	if _, err := os.Stat(targetSubdir); !os.IsNotExist(err) {
+		t.Fatalf("expected targetSubdir not to exist yet")
+	}
+
+	res, err := hub.RunTurn(context.Background(), nodeID, executor.TurnRequest{
+		TurnID:        "turn_mkdir",
+		WorkDir:       targetSubdir,
+		AutoCreateDir: true,
+		Engine:        executor.EngineAgy,
+		PromptText:    "hi",
+	}, executor.Callbacks{})
+	if err != nil {
+		t.Fatalf("RunTurn with AutoCreateDir failed: %v", err)
+	}
+	if res.FinalText != "created_ok" || seenDir != targetSubdir {
+		t.Fatalf("unexpected result=%+v seenDir=%q", res, seenDir)
+	}
+	if st, err := os.Stat(targetSubdir); err != nil || !st.IsDir() {
+		t.Fatalf("expected targetSubdir to exist on disk after RunTurn: %v", err)
 	}
 }

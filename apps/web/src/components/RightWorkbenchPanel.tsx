@@ -187,7 +187,7 @@ export function RightWorkbenchPanel({
   );
   const newTargetOffline = newTarget.isRemote && !newTarget.online;
   const newTargetUnmapped =
-    newTarget.isRemote && !isStudio && !isProjectRootMapped(project, newTarget.nodeId);
+    newTarget.isRemote && !isStudio && !isProjectRootMapped(project, newTarget.nodeId, nodes);
 
   const handleCreateSession = async (e?: React.FormEvent) => {
     e?.preventDefault();
