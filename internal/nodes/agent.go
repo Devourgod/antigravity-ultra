@@ -43,9 +43,10 @@ type AgentConfig struct {
 	ClaudeBin       string
 	GeminiBin       string
 	ClaudeConfigDir string
-	Version         string
-	ProjectRoots    map[string]string
-	Runner          func(context.Context, executor.TurnRequest, executor.Callbacks) (executor.TurnResult, error) // optional override for tests, defaults to executor.RunTurn
+	Version           string
+	ProjectRoots      map[string]string
+	DisableAutoUpdate bool
+	Runner            func(context.Context, executor.TurnRequest, executor.Callbacks) (executor.TurnResult, error) // optional override for tests, defaults to executor.RunTurn
 
 	// Optional overrides for logging, testing, and engine detection.
 	Logger            func(format string, args ...any)
@@ -53,6 +54,31 @@ type AgentConfig struct {
 	InitialBackoff    time.Duration
 	MaxBackoff        time.Duration
 	DetectEngines     func(ctx context.Context, agyBin, claudeBin, geminiBin string) []executor.EngineStatus
+	BinarySHA256      string                                            // optional override for tests
+	SelfUpdateHook    func(ctx context.Context, targetSHA string) error // optional override for tests
+}
+
+type updateTracker struct {
+	mu        sync.Mutex
+	failedSHA string
+}
+
+func (u *updateTracker) getFailed() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.failedSHA
+}
+
+func (u *updateTracker) setFailed(sha string) {
+	u.mu.Lock()
+	u.failedSHA = strings.ToLower(strings.TrimSpace(sha))
+	u.mu.Unlock()
+}
+
+func (u *updateTracker) clearFailed() {
+	u.mu.Lock()
+	u.failedSHA = ""
+	u.mu.Unlock()
 }
 
 // RunAgent connects to the AGU Hub over reverse WebSocket, announces local engine
@@ -88,6 +114,22 @@ func RunAgent(ctx context.Context, cfg AgentConfig) error {
 		maxBackoff = minBackoff
 	}
 
+	selfSHA := strings.TrimSpace(cfg.BinarySHA256)
+	if cfg.Runner == nil && cfg.SelfUpdateHook == nil {
+		if exePath, exeErr := SelfExecutablePath(); exeErr == nil && !isGoTestBinary(exePath) {
+			CleanupOldBinary(exePath)
+			if selfSHA == "" {
+				if sum, _, sumErr := FileSHA256(exePath); sumErr == nil {
+					selfSHA = sum
+				}
+			}
+			if os.Getenv("AGU_AGENT_UPDATED") == "1" && selfSHA != "" {
+				logf("[agu-agent] 自更新完成，当前已运行最新二进制 (sha256=%s)", shortSHA(selfSHA))
+			}
+		}
+	}
+
+	tracker := &updateTracker{}
 	backoff := minBackoff
 	attempt := 0
 	for {
@@ -95,8 +137,8 @@ func RunAgent(ctx context.Context, cfg AgentConfig) error {
 			return nil
 		}
 		attempt++
-		connected, err := runAgentOnce(ctx, cfg, httpBase, wsURL, token, heartbeatInterval, logf)
-		if ctx.Err() != nil {
+		connected, updatedExit, err := runAgentOnce(ctx, cfg, httpBase, wsURL, token, selfSHA, tracker, heartbeatInterval, logf)
+		if updatedExit || ctx.Err() != nil {
 			return nil
 		}
 		if connected {
@@ -177,10 +219,17 @@ type agentSession struct {
 	writeMu sync.Mutex
 
 	defaultEngine string
+	selfSHA       string
+	tracker       *updateTracker
 	httpClient    *http.Client
 
 	turnsMu     sync.Mutex
 	activeTurns map[string]context.CancelFunc
+
+	updateMu         sync.Mutex
+	updating         bool
+	pendingUpdateSHA string
+	updatedRestart   atomic.Bool
 
 	permsMu      sync.Mutex
 	pendingPerms map[string]chan acp.PermissionResponse
@@ -229,10 +278,11 @@ func (s *agentSession) runningCount() int {
 func runAgentOnce(
 	ctx context.Context,
 	cfg AgentConfig,
-	httpBase, wsURL, token string,
+	httpBase, wsURL, token, selfSHA string,
+	tracker *updateTracker,
 	heartbeatInterval time.Duration,
 	logf func(string, ...any),
-) (bool, error) {
+) (bool, bool, error) {
 	headers := http.Header{}
 	headers.Set(NodeTokenHeader, token)
 
@@ -246,11 +296,11 @@ func runAgentOnce(
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-				return false, fmt.Errorf("认证失败 (HTTP %d)，请确认节点令牌是否正确或未重置: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+				return false, false, fmt.Errorf("认证失败 (HTTP %d)，请确认节点令牌是否正确或未重置: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			}
-			return false, fmt.Errorf("握手失败 (HTTP %d): %v %s", resp.StatusCode, err, strings.TrimSpace(string(body)))
+			return false, false, fmt.Errorf("握手失败 (HTTP %d): %v %s", resp.StatusCode, err, strings.TrimSpace(string(body)))
 		}
-		return false, fmt.Errorf("无法连接中心节点 %s: %w", wsURL, err)
+		return false, false, fmt.Errorf("无法连接中心节点 %s: %w", wsURL, err)
 	}
 
 	detectFn := cfg.DetectEngines
@@ -283,6 +333,8 @@ func runAgentOnce(
 		logf:          logf,
 		ws:            ws,
 		defaultEngine: defaultEngine,
+		selfSHA:       selfSHA,
+		tracker:       tracker,
 		httpClient:    &http.Client{Timeout: 5 * time.Minute},
 		activeTurns:   make(map[string]context.CancelFunc),
 		pendingPerms:  make(map[string]chan acp.PermissionResponse),
@@ -339,13 +391,14 @@ func runAgentOnce(
 		Arch:          runtime.GOARCH,
 		Hostname:      hostname,
 		Version:       cfg.Version,
+		BinarySHA256:  selfSHA,
 		Engines:       engines,
 		DefaultEngine: defaultEngine,
 		WorkspaceRoot: strings.TrimSpace(cfg.WorkspaceRoot),
 		ProjectRoots:  rootsCopy,
 	}
 	if err := sess.sendEnvelope(MsgHello, "", newRandomID("hello"), hello); err != nil {
-		return false, fmt.Errorf("发送节点注册消息失败: %w", err)
+		return false, false, fmt.Errorf("发送节点注册消息失败: %w", err)
 	}
 
 	// Periodic heartbeat loop.
@@ -371,7 +424,10 @@ func runAgentOnce(
 	for {
 		msgType, data, err := ws.ReadMessage()
 		if err != nil {
-			return connected, err
+			if sess.updatedRestart.Load() {
+				return connected, true, nil
+			}
+			return connected, false, err
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(defaultAgentReadTimeout))
 		if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
@@ -389,6 +445,15 @@ func runAgentOnce(
 				connected = true
 				logf("[agu-agent] 已在线接入中心节点: %s | 节点ID: %s | 名称: %s | 引擎: %s",
 					httpBase, ack.NodeID, firstNonEmptyStr(ack.NodeName, nodeName), formatEnginesSummary(engines))
+				if ack.UpdateAvailable && strings.TrimSpace(ack.TargetSHA256) != "" {
+					sess.requestSelfUpdate(sessCtx, ack.TargetSHA256, false)
+				}
+			}
+
+		case MsgNodeUpdate:
+			p, err := unmarshalPayload[NodeUpdatePayload](env.Payload)
+			if err == nil && strings.TrimSpace(p.TargetSHA256) != "" {
+				sess.requestSelfUpdate(sessCtx, p.TargetSHA256, true)
 			}
 
 		case MsgPing:
@@ -469,7 +534,11 @@ func (s *agentSession) handleTurnStart(sessCtx context.Context, payload TurnStar
 		turnCancel()
 		s.turnsMu.Lock()
 		delete(s.activeTurns, turnID)
+		remaining := len(s.activeTurns)
 		s.turnsMu.Unlock()
+		if remaining == 0 {
+			s.triggerPendingUpdateIfIdle(sessCtx)
+		}
 	}()
 
 	// Ensure working directory exists on this node when auto-derived from WorkspaceRoot.
@@ -715,6 +784,128 @@ func (s *agentSession) downloadAttachment(ctx context.Context, tmpDir string, id
 		return "", closeErr
 	}
 	return dstPath, nil
+}
+
+func (s *agentSession) requestSelfUpdate(sessCtx context.Context, targetSHA string, manual bool) {
+	targetSHA = strings.ToLower(strings.TrimSpace(targetSHA))
+	if targetSHA == "" {
+		return
+	}
+	if !manual && s.cfg.DisableAutoUpdate {
+		return
+	}
+	if s.selfSHA != "" && strings.EqualFold(s.selfSHA, targetSHA) {
+		if manual {
+			s.logf("[agu-agent] 当前已是最新版本 (sha256=%s)，无需更新。", shortSHA(s.selfSHA))
+		}
+		return
+	}
+	if manual && s.tracker != nil {
+		s.tracker.clearFailed()
+	}
+	if !manual && s.tracker != nil && strings.EqualFold(s.tracker.getFailed(), targetSHA) {
+		return
+	}
+
+	s.updateMu.Lock()
+	if s.updating {
+		s.pendingUpdateSHA = targetSHA
+		s.updateMu.Unlock()
+		return
+	}
+	if running := s.runningCount(); running > 0 {
+		s.pendingUpdateSHA = targetSHA
+		s.updateMu.Unlock()
+		s.logf("[agu-agent] 检测到新版本 (%s)，等待当前 %d 个运行中任务完成后自动更新...", shortSHA(targetSHA), running)
+		return
+	}
+	s.updating = true
+	s.pendingUpdateSHA = ""
+	s.updateMu.Unlock()
+
+	go s.performSelfUpdate(sessCtx, targetSHA)
+}
+
+func (s *agentSession) triggerPendingUpdateIfIdle(sessCtx context.Context) {
+	s.updateMu.Lock()
+	if s.updating || s.pendingUpdateSHA == "" || s.runningCount() > 0 {
+		s.updateMu.Unlock()
+		return
+	}
+	targetSHA := s.pendingUpdateSHA
+	s.pendingUpdateSHA = ""
+	s.updating = true
+	s.updateMu.Unlock()
+
+	go s.performSelfUpdate(sessCtx, targetSHA)
+}
+
+func (s *agentSession) performSelfUpdate(sessCtx context.Context, targetSHA string) {
+	finishFailure := func(err error) {
+		if s.tracker != nil {
+			s.tracker.setFailed(targetSHA)
+		}
+		s.logf("[agu-agent] 自动更新失败（保持当前版本继续运行）: %v", err)
+		s.updateMu.Lock()
+		s.updating = false
+		s.updateMu.Unlock()
+	}
+
+	if s.cfg.SelfUpdateHook != nil {
+		if err := s.cfg.SelfUpdateHook(sessCtx, targetSHA); err != nil {
+			finishFailure(err)
+			return
+		}
+		s.updatedRestart.Store(true)
+		s.closeWS()
+		return
+	}
+
+	exePath, err := SelfExecutablePath()
+	if err != nil {
+		finishFailure(err)
+		return
+	}
+	if isGoTestBinary(exePath) {
+		s.updateMu.Lock()
+		s.updating = false
+		s.updateMu.Unlock()
+		return
+	}
+
+	s.logf("[agu-agent] 发现主控端新版本 (%s -> %s)，正在下载并校验...", shortSHA(s.selfSHA), shortSHA(targetSHA))
+	newPath := exePath + ".new"
+	dlCtx, cancel := context.WithTimeout(sessCtx, 3*time.Minute)
+	err = DownloadAndVerifyBinary(dlCtx, s.httpClient, s.httpBase, s.token, runtime.GOOS, runtime.GOARCH, targetSHA, newPath)
+	cancel()
+	if err != nil {
+		finishFailure(err)
+		return
+	}
+
+	// Re-check idle status before touching the binary so an active turn is never disrupted.
+	if running := s.runningCount(); running > 0 {
+		_ = os.Remove(newPath)
+		s.updateMu.Lock()
+		s.updating = false
+		s.pendingUpdateSHA = targetSHA
+		s.updateMu.Unlock()
+		s.logf("[agu-agent] 下载完成但当前有 %d 个任务在执行，待任务结束后再重启更新。", running)
+		return
+	}
+
+	s.logf("[agu-agent] 新版本 SHA-256 校验通过 (%s)，正在原子替换并重启...", shortSHA(targetSHA))
+	s.updatedRestart.Store(true)
+	s.closeWS()
+
+	if err := ApplyBinarySwapAndRestart(exePath, newPath, os.Args[1:]); err != nil {
+		s.updatedRestart.Store(false)
+		_ = os.Remove(newPath)
+		finishFailure(err)
+		return
+	}
+	// On Windows the updated child process has already started; exit cleanly so `<exe>.old` unlocks.
+	os.Exit(0)
 }
 
 func resolveSelfExecutable() string {

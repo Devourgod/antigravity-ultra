@@ -36,6 +36,7 @@ type OnlineNodeInfo struct {
 	Arch          string                  `json:"arch"`
 	Hostname      string                  `json:"hostname,omitempty"`
 	Version       string                  `json:"version,omitempty"`
+	BinarySHA256  string                  `json:"binarySha256,omitempty"`
 	Engines       []executor.EngineStatus `json:"engines,omitempty"`
 	DefaultEngine string                  `json:"defaultEngine,omitempty"`
 	WorkspaceRoot string                  `json:"workspaceRoot,omitempty"`
@@ -71,6 +72,8 @@ func cloneOnlineNodeInfo(in OnlineNodeInfo) OnlineNodeInfo {
 type HubHooks struct {
 	OnNodeHello      func(OnlineNodeInfo)
 	OnNodeDisconnect func(nodeID string)
+	// ResolveBinary optionally overrides binary lookup for remote self-update checks.
+	ResolveBinary func(osName, arch string) BinaryMeta
 }
 
 // Hub manages active reverse-WebSocket connections from remote agu agents and
@@ -390,6 +393,7 @@ func (h *Hub) handleEnvelope(nc *nodeConn, env Envelope) {
 		nc.info.Arch = hello.Arch
 		nc.info.Hostname = hello.Hostname
 		nc.info.Version = hello.Version
+		nc.info.BinarySHA256 = strings.TrimSpace(hello.BinarySHA256)
 		if strings.TrimSpace(hello.DefaultEngine) != "" {
 			nc.info.DefaultEngine = executor.NormalizeEngine(hello.DefaultEngine)
 		} else {
@@ -413,10 +417,17 @@ func (h *Hub) handleEnvelope(nc *nodeConn, env Envelope) {
 		if h.hooks.OnNodeHello != nil {
 			h.hooks.OnNodeHello(snap)
 		}
-		_ = nc.sendEnvelope(MsgHelloAck, "", env.RequestID, HelloAck{
+		ack := HelloAck{
 			NodeID:   snap.NodeID,
 			NodeName: snap.Name,
-		})
+		}
+		if meta := h.ResolveBinary(snap.OS, snap.Arch); meta.Available && meta.SHA256 != "" {
+			ack.TargetSHA256 = meta.SHA256
+			if snap.BinarySHA256 != "" && !strings.EqualFold(meta.SHA256, snap.BinarySHA256) {
+				ack.UpdateAvailable = true
+			}
+		}
+		_ = nc.sendEnvelope(MsgHelloAck, "", env.RequestID, ack)
 
 	case MsgHeartbeat:
 		hb, err := unmarshalPayload[NodeHeartbeat](env.Payload)
@@ -688,6 +699,55 @@ func (h *Hub) RunTurn(ctx context.Context, nodeID string, req executor.TurnReque
 			return executor.TurnResult{}, ctx.Err()
 		}
 	}
+}
+
+// SetBinaryResolver overrides how the Hub resolves distributable agent binaries (mainly for tests).
+func (h *Hub) SetBinaryResolver(fn func(osName, arch string) BinaryMeta) {
+	h.mu.Lock()
+	h.hooks.ResolveBinary = fn
+	h.mu.Unlock()
+}
+
+// ResolveBinary returns the best distributable AGU binary metadata for (osName, arch).
+func (h *Hub) ResolveBinary(osName, arch string) BinaryMeta {
+	h.mu.RLock()
+	fn := h.hooks.ResolveBinary
+	h.mu.RUnlock()
+	if fn != nil {
+		return fn(osName, arch)
+	}
+	return ResolveHubBinary(osName, arch)
+}
+
+// RequestNodeUpdate pushes a `node.update` command to an online remote node if a
+// newer matching binary is available on the Hub.
+func (h *Hub) RequestNodeUpdate(nodeID string) (BinaryMeta, error) {
+	h.mu.RLock()
+	nc := h.nodes[nodeID]
+	closed := h.closed
+	h.mu.RUnlock()
+	if closed {
+		return BinaryMeta{}, ErrHubClosed
+	}
+	if nc == nil {
+		return BinaryMeta{}, ErrNodeOffline
+	}
+	snap := nc.snapshot()
+	meta := h.ResolveBinary(snap.OS, snap.Arch)
+	if !meta.Available || meta.SHA256 == "" {
+		return meta, fmt.Errorf("主控端未找到适配 %s/%s 的 agu 二进制包（可在主控 bin/ 目录放置 agu-%s-%s）",
+			firstNonEmptyStr(snap.OS, "?"), firstNonEmptyStr(snap.Arch, "?"),
+			firstNonEmptyStr(snap.OS, "linux"), firstNonEmptyStr(snap.Arch, "amd64"))
+	}
+	if snap.BinarySHA256 != "" && strings.EqualFold(snap.BinarySHA256, meta.SHA256) {
+		return meta, nil
+	}
+	if err := nc.sendEnvelope(MsgNodeUpdate, "", newRandomID("upd"), NodeUpdatePayload{
+		TargetSHA256: meta.SHA256,
+	}); err != nil {
+		return meta, fmt.Errorf("下发更新指令失败: %w", err)
+	}
+	return meta, nil
 }
 
 func newRandomID(prefix string) string {

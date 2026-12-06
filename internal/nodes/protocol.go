@@ -28,6 +28,7 @@ const (
 	MsgTurnStart       = "turn.start"
 	MsgTurnCancel      = "turn.cancel"
 	MsgPermissionReply = "permission.reply"
+	MsgNodeUpdate      = "node.update"
 )
 
 // Delta kinds carried by TurnDeltaPayload.
@@ -66,6 +67,7 @@ type NodeHello struct {
 	Arch          string                  `json:"arch"`
 	Hostname      string                  `json:"hostname,omitempty"`
 	Version       string                  `json:"version,omitempty"`
+	BinarySHA256  string                  `json:"binarySha256,omitempty"`
 	Engines       []executor.EngineStatus `json:"engines,omitempty"`
 	DefaultEngine string                  `json:"defaultEngine,omitempty"`
 	WorkspaceRoot string                  `json:"workspaceRoot,omitempty"`
@@ -74,8 +76,15 @@ type NodeHello struct {
 
 // HelloAck is sent by the Hub in response to NodeHello.
 type HelloAck struct {
-	NodeID   string `json:"nodeId"`
-	NodeName string `json:"nodeName"`
+	NodeID          string `json:"nodeId"`
+	NodeName        string `json:"nodeName"`
+	TargetSHA256    string `json:"targetSha256,omitempty"`
+	UpdateAvailable bool   `json:"updateAvailable,omitempty"`
+}
+
+// NodeUpdatePayload instructs a connected remote agent to self-update when idle.
+type NodeUpdatePayload struct {
+	TargetSHA256 string `json:"targetSha256"`
 }
 
 // NodeHeartbeat reports periodic liveness and active turn count from a Node.
