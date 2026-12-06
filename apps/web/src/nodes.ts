@@ -267,6 +267,20 @@ export function getOrderedEnginesForNode(node: NodeInfo): EngineStatus[] {
   return out;
 }
 
+export function getAllowedEngineSet(node: Pick<NodeInfo, 'allowedEngines'> | null | undefined): Set<string> | null {
+  const list = (node?.allowedEngines || []).map((x) => x.trim()).filter(Boolean);
+  if (list.length === 0) return null;
+  return new Set(list);
+}
+
+export function getSelectableEnginesForNode(node: NodeInfo): EngineStatus[] {
+  const ordered = getOrderedEnginesForNode(node);
+  const allowedSet = getAllowedEngineSet(node);
+  if (!allowedSet) return ordered;
+  const filtered = ordered.filter((e) => allowedSet.has(e.engine));
+  return filtered.length > 0 ? filtered : ordered;
+}
+
 export function shouldShowThreadBadge(
   thread: Pick<Thread, 'nodeId' | 'engine'>,
   nodes: NodeInfo[],

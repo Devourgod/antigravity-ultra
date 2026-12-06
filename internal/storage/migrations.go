@@ -353,4 +353,11 @@ var migrations = []Migration{
 			`ALTER TABLE nodes ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''`,
 		},
 	},
+	{
+		Version: 11,
+		Name:    "agu_v2_node_allowed_engines",
+		SQL: []string{
+			`ALTER TABLE nodes ADD COLUMN allowed_engines_json TEXT NOT NULL DEFAULT '[]'`,
+		},
+	},
 }

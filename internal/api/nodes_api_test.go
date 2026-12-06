@@ -741,3 +741,170 @@ func TestNodeBinaryDistributionEndpointsAndRBAC(t *testing.T) {
 		t.Fatalf("expected 409 for offline node update, got %d body=%s", recAdmUpd.Code, recAdmUpd.Body.String())
 	}
 }
+
+func TestNodeAllowedEnginesRestrictionAndEnforcement(t *testing.T) {
+	dir := t.TempDir()
+	projRoot := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(projRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dir, ".local")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Provider = "mock"
+	cfg.Path = filepath.Join(dataDir, "settings.json")
+	cfg.Server.ArtifactDir = filepath.Join(dataDir, "artifacts")
+	cfg.Server.UploadDir = filepath.Join(dataDir, "uploads")
+	cfg.Server.CacheDir = filepath.Join(dataDir, "cache")
+	cfg.Server.InternalToken = "internal-test-tok"
+
+	store, err := storage.Open(filepath.Join(dataDir, "agu.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	hub := bus.New()
+	rt := agent.New(store, cfg, providers.NewMock(), hub)
+	if err := rt.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	srv := New(store, rt, cfg, hub)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx := context.Background()
+	p, err := store.CreateProject(ctx, "AllowlistProj", projRoot, "", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Create remote node restricted to claude only (even if defaultEngine="agy" is sent, snaps to claude)
+	createResp, err := http.Post(ts.URL+"/api/nodes", "application/json",
+		strings.NewReader(`{"name":"ClaudeOnly","defaultEngine":"agy","allowedEngines":["claude"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct {
+		Node domain.NodeInfo `json:"node"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/nodes status=%d", createResp.StatusCode)
+	}
+	if len(created.Node.AllowedEngines) != 1 || created.Node.AllowedEngines[0] != "claude" || created.Node.DefaultEngine != "claude" {
+		t.Fatalf("unexpected created node allowlist/default: %+v", created.Node)
+	}
+
+	// 2. Creating a thread with disallowed engine ("agy") on ClaudeOnly node MUST return 400
+	badThreadResp, err := http.Post(ts.URL+"/api/projects/"+p.ID+"/threads", "application/json",
+		strings.NewReader(`{"title":"误选agy","task":"test","nodeId":"`+created.Node.ID+`","engine":"agy"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badThreadResp.Body.Close()
+	if badThreadResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when selecting disallowed engine on remote node, got %d", badThreadResp.StatusCode)
+	}
+
+	// 3. Restrict local node to agy only via PATCH /api/nodes/local and verify persistence + rejection of claude
+	patchLocalReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/nodes/local",
+		strings.NewReader(`{"allowedEngines":["agy"]}`))
+	patchLocalReq.Header.Set("Content-Type", "application/json")
+	patchLocalResp, err := http.DefaultClient.Do(patchLocalReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localInfo domain.NodeInfo
+	if err := json.NewDecoder(patchLocalResp.Body).Decode(&localInfo); err != nil {
+		t.Fatal(err)
+	}
+	_ = patchLocalResp.Body.Close()
+	if patchLocalResp.StatusCode != http.StatusOK || len(localInfo.AllowedEngines) != 1 || localInfo.AllowedEngines[0] != "agy" {
+		t.Fatalf("unexpected local patch response: code=%d info=%+v", patchLocalResp.StatusCode, localInfo)
+	}
+	reloadedCfg, err := config.Load(cfg.Path)
+	if err != nil || len(reloadedCfg.CLI.AllowedEngines) != 1 || reloadedCfg.CLI.AllowedEngines[0] != "agy" {
+		t.Fatalf("expected local allowedEngines persisted in settings.json, got %+v err=%v", reloadedCfg.CLI.AllowedEngines, err)
+	}
+
+	// Disallowed claude on local MUST fail with 400
+	badLocalResp, err := http.Post(ts.URL+"/api/projects/"+p.ID+"/threads", "application/json",
+		strings.NewReader(`{"title":"本机误选claude","task":"test","nodeId":"local","engine":"claude"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badLocalResp.Body.Close()
+	if badLocalResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when selecting disallowed engine on local node, got %d", badLocalResp.StatusCode)
+	}
+
+	// Allowed agy on local succeeds
+	okLocalResp, err := http.Post(ts.URL+"/api/projects/"+p.ID+"/threads", "application/json",
+		strings.NewReader(`{"title":"本机agy","task":"test","nodeId":"local","engine":"agy"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var okTh domain.Thread
+	if err := json.NewDecoder(okLocalResp.Body).Decode(&okTh); err != nil {
+		t.Fatal(err)
+	}
+	_ = okLocalResp.Body.Close()
+	if okLocalResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for allowed local agy thread, got %d", okLocalResp.StatusCode)
+	}
+
+	// 4. Switching thread target to ClaudeOnly with disallowed explicit engine returns 400
+	badTargetReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/threads/"+okTh.ID+"/target",
+		strings.NewReader(`{"nodeId":"`+created.Node.ID+`","engine":"gemini-cli"}`))
+	badTargetReq.Header.Set("Content-Type", "application/json")
+	badTargetResp, err := http.DefaultClient.Do(badTargetReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badTargetResp.Body.Close()
+	if badTargetResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for disallowed target switch, got %d", badTargetResp.StatusCode)
+	}
+
+	// 5. Switching node without specifying engine auto-clears incompatible old engine ("agy") -> ""
+	switchNodeReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/threads/"+okTh.ID+"/target",
+		strings.NewReader(`{"nodeId":"`+created.Node.ID+`"}`))
+	switchNodeReq.Header.Set("Content-Type", "application/json")
+	switchNodeResp, err := http.DefaultClient.Do(switchNodeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var switchedTh domain.Thread
+	if err := json.NewDecoder(switchNodeResp.Body).Decode(&switchedTh); err != nil {
+		t.Fatal(err)
+	}
+	_ = switchNodeResp.Body.Close()
+	if switchNodeResp.StatusCode != http.StatusOK || switchedTh.NodeID != created.Node.ID || switchedTh.Engine != "" {
+		t.Fatalf("expected smooth node switch resetting incompatible engine, code=%d th=%+v", switchNodeResp.StatusCode, switchedTh)
+	}
+
+	// 6. Clearing allowlist restores all engines
+	clearReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/nodes/"+created.Node.ID,
+		strings.NewReader(`{"allowedEngines":[]}`))
+	clearReq.Header.Set("Content-Type", "application/json")
+	clearResp, err := http.DefaultClient.Do(clearReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clearedNode domain.NodeInfo
+	if err := json.NewDecoder(clearResp.Body).Decode(&clearedNode); err != nil {
+		t.Fatal(err)
+	}
+	_ = clearResp.Body.Close()
+	if clearResp.StatusCode != http.StatusOK || len(clearedNode.AllowedEngines) != 0 {
+		t.Fatalf("expected cleared allowedEngines, code=%d node=%+v", clearResp.StatusCode, clearedNode)
+	}
+}

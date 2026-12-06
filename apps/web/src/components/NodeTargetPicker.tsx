@@ -16,7 +16,7 @@ import {
   ensureNodesWithLocal,
   getEffectiveThreadTarget,
   getNodeDisplayName,
-  getOrderedEnginesForNode,
+  getSelectableEnginesForNode,
   isProjectRootMapped,
   shouldShowThreadBadge,
 } from '../nodes';
@@ -250,7 +250,7 @@ export function NodeTargetPicker({
               const nOnline = n.isLocal || n.online;
               const nName = getNodeDisplayName(n, n.id);
               const nUnmapped = !n.isLocal && !isProjectRootMapped(project, n.id, allNodes);
-              const engines = getOrderedEnginesForNode(n);
+              const engines = getSelectableEnginesForNode(n);
               const hasDetectedList = Array.isArray(n.engines) && n.engines.length > 0;
               return (
                 <div key={n.id} className="space-y-0.5">
