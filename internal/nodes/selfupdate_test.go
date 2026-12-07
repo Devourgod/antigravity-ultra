@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -264,4 +266,119 @@ func TestAgentAutoUpdateOnHelloAndIdleDeferral(t *testing.T) {
 			t.Fatal("deferred self-update did not trigger after turn became idle")
 		}
 	})
+}
+
+func TestRunAgentWaitsForSelfUpdateSwapBeforeReturning(t *testing.T) {
+	newSHA := strings.Repeat("d", 64)
+	oldSHA := strings.Repeat("c", 64)
+
+	hub := NewHub(HubHooks{
+		ResolveBinary: func(osName, arch string) BinaryMeta {
+			return BinaryMeta{Available: true, OS: osName, Arch: arch, SHA256: newSHA, Size: 1024}
+		},
+	})
+	defer hub.Close()
+
+	srv := startTestNodeServer(t, hub, "nd_wait_swap", "WaitWin", "tok_wait", nil)
+	var swapCompleted atomic.Bool
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	err := RunAgent(ctx, AgentConfig{
+		ServerURL:    srv.URL,
+		Token:        "tok_wait",
+		Name:         "WaitWin",
+		BinarySHA256: oldSHA,
+		Logger:       func(string, ...any) {},
+		DetectEngines: func(context.Context, string, string, string) []executor.EngineStatus {
+			return []executor.EngineStatus{{Engine: executor.EngineAgy, Available: true}}
+		},
+		SelfUpdateHook: func(_ context.Context, targetSHA string) error {
+			time.Sleep(250 * time.Millisecond)
+			swapCompleted.Store(true)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunAgent returned error: %v", err)
+	}
+	if !swapCompleted.Load() {
+		t.Fatal("RunAgent returned BEFORE SelfUpdateHook completed — race condition regressed!")
+	}
+}
+
+// TestHelperSelfUpdateChild is a real subprocess helper invoked by TestApplyBinarySwapAndRestartRealProcess.
+func TestHelperSelfUpdateChild(t *testing.T) {
+	marker := os.Getenv("AGU_TEST_SELFUPDATE_MARKER")
+	if marker == "" {
+		return
+	}
+	exePath, err := SelfExecutablePath()
+	if err != nil {
+		t.Fatalf("SelfExecutablePath: %v", err)
+	}
+	if os.Getenv("AGU_AGENT_UPDATED") == "1" {
+		CleanupOldBinary(exePath)
+		_ = os.WriteFile(marker, []byte("RELAUNCHED:"+strconv.Itoa(os.Getpid())), 0o644)
+		return
+	}
+	newPath := exePath + ".new"
+	childPID, err := ApplyBinarySwapAndRestart(exePath, newPath, []string{"-test.run=^TestHelperSelfUpdateChild$"})
+	if err != nil {
+		t.Fatalf("ApplyBinarySwapAndRestart: %v", err)
+	}
+	if childPID <= 0 {
+		t.Fatalf("expected positive child PID, got %d", childPID)
+	}
+}
+
+func TestApplyBinarySwapAndRestartRealProcess(t *testing.T) {
+	selfExe, err := SelfExecutablePath()
+	if err != nil {
+		t.Fatalf("SelfExecutablePath: %v", err)
+	}
+	raw, err := os.ReadFile(selfExe)
+	if err != nil {
+		t.Fatalf("read test binary: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	exeV1 := filepath.Join(tmpDir, "fake-agu"+ext)
+	exeNew := exeV1 + ".new"
+	if err := os.WriteFile(exeV1, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exeNew, raw, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(tmpDir, "relaunched.txt")
+	cmd := exec.Command(exeV1, "-test.run=^TestHelperSelfUpdateChild$")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "AGU_TEST_SELFUPDATE_MARKER="+marker)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("v1 helper failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var content string
+	for time.Now().Before(deadline) {
+		if b, rerr := os.ReadFile(marker); rerr == nil && strings.HasPrefix(string(b), "RELAUNCHED:") {
+			content = strings.TrimSpace(string(b))
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if content == "" {
+		t.Fatalf("relaunched v2 child process never wrote marker file! v1 output:\n%s", string(out))
+	}
+	if _, err := os.Stat(exeNew); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to have been moved into %s", exeNew, exeV1)
+	}
 }

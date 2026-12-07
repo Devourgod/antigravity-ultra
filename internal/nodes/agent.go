@@ -230,6 +230,7 @@ type agentSession struct {
 	updating         bool
 	pendingUpdateSHA string
 	updatedRestart   atomic.Bool
+	updateWG         sync.WaitGroup
 
 	permsMu      sync.Mutex
 	pendingPerms map[string]chan acp.PermissionResponse
@@ -425,7 +426,12 @@ func runAgentOnce(
 		msgType, data, err := ws.ReadMessage()
 		if err != nil {
 			if sess.updatedRestart.Load() {
-				return connected, true, nil
+				// Wait until performSelfUpdate finishes binary swap & spawning the new process
+				// so main() never exits before the replacement process is launched!
+				sess.updateWG.Wait()
+				if sess.updatedRestart.Load() {
+					return connected, true, nil
+				}
 			}
 			return connected, false, err
 		}
@@ -823,7 +829,11 @@ func (s *agentSession) requestSelfUpdate(sessCtx context.Context, targetSHA stri
 	s.pendingUpdateSHA = ""
 	s.updateMu.Unlock()
 
-	go s.performSelfUpdate(sessCtx, targetSHA)
+	s.updateWG.Add(1)
+	go func() {
+		defer s.updateWG.Done()
+		s.performSelfUpdate(sessCtx, targetSHA)
+	}()
 }
 
 func (s *agentSession) triggerPendingUpdateIfIdle(sessCtx context.Context) {
@@ -837,7 +847,11 @@ func (s *agentSession) triggerPendingUpdateIfIdle(sessCtx context.Context) {
 	s.updating = true
 	s.updateMu.Unlock()
 
-	go s.performSelfUpdate(sessCtx, targetSHA)
+	s.updateWG.Add(1)
+	go func() {
+		defer s.updateWG.Done()
+		s.performSelfUpdate(sessCtx, targetSHA)
+	}()
 }
 
 func (s *agentSession) performSelfUpdate(sessCtx context.Context, targetSHA string) {
@@ -898,14 +912,14 @@ func (s *agentSession) performSelfUpdate(sessCtx context.Context, targetSHA stri
 	s.updatedRestart.Store(true)
 	s.closeWS()
 
-	if err := ApplyBinarySwapAndRestart(exePath, newPath, os.Args[1:]); err != nil {
+	newPID, err := ApplyBinarySwapAndRestart(exePath, newPath, os.Args[1:])
+	if err != nil {
 		s.updatedRestart.Store(false)
 		_ = os.Remove(newPath)
 		finishFailure(err)
 		return
 	}
-	// On Windows the updated child process has already started; exit cleanly so `<exe>.old` unlocks.
-	os.Exit(0)
+	s.logf("[agu-agent] 新版进程已拉起 (PID=%d)，旧进程即将退出。", newPID)
 }
 
 func resolveSelfExecutable() string {
