@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agu/internal/bus"
 	"agu/internal/config"
@@ -363,5 +364,61 @@ func TestLazyActivitiesGzipAndThumb(t *testing.T) {
 	}
 	if thRec.Body.Len() >= pngBuf.Len()/2 {
 		t.Fatalf("expected thumb (%d bytes) to be much smaller than original PNG (%d bytes)", thRec.Body.Len(), pngBuf.Len())
+	}
+	// Mutable project images (both thumb and original) must use no-cache + strong ETag so overwritten files never stay stale.
+	if cc := thRec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("expected no-cache on project image thumb, got %q", cc)
+	}
+	thumbETag1 := thRec.Header().Get("ETag")
+	if thumbETag1 == "" {
+		t.Fatal("expected ETag on project image thumb")
+	}
+	// Full-size original image check
+	origReq1 := httptest.NewRequest(http.MethodGet, "/api/projects/"+prj.ID+"/file/raw?path=shot.png", nil)
+	origRec1 := httptest.NewRecorder()
+	h.ServeHTTP(origRec1, origReq1)
+	if origRec1.Code != 200 {
+		t.Fatalf("orig status=%d", origRec1.Code)
+	}
+	if cc := origRec1.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Fatalf("expected no-cache on project image raw, got %q", cc)
+	}
+	origETag1 := origRec1.Header().Get("ETag")
+	if origETag1 == "" {
+		t.Fatal("expected ETag on project image raw")
+	}
+	// Matching ETag returns 304 Not Modified
+	orig304Req := httptest.NewRequest(http.MethodGet, "/api/projects/"+prj.ID+"/file/raw?path=shot.png", nil)
+	orig304Req.Header.Set("If-None-Match", origETag1)
+	orig304Rec := httptest.NewRecorder()
+	h.ServeHTTP(orig304Rec, orig304Req)
+	if orig304Rec.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 for matching project image ETag, got %d", orig304Rec.Code)
+	}
+	// Overwriting the same filename (even with a different mtime) must immediately invalidate the ETag and return 200 with new bytes.
+	img2 := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	for y := 0; y < 360; y++ {
+		for x := 0; x < 640; x++ {
+			img2.SetRGBA(x, y, color.RGBA{R: 220, G: uint8(y % 256), B: uint8(x % 256), A: 255})
+		}
+	}
+	var pngBuf2 bytes.Buffer
+	if err := png.Encode(&pngBuf2, img2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prj.Root, "shot.png"), pngBuf2.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backTime := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	_ = os.Chtimes(filepath.Join(prj.Root, "shot.png"), backTime, backTime)
+	origReq2 := httptest.NewRequest(http.MethodGet, "/api/projects/"+prj.ID+"/file/raw?path=shot.png", nil)
+	origReq2.Header.Set("If-None-Match", origETag1)
+	origRec2 := httptest.NewRecorder()
+	h.ServeHTTP(origRec2, origReq2)
+	if origRec2.Code != http.StatusOK || !bytes.Equal(origRec2.Body.Bytes(), pngBuf2.Bytes()) {
+		t.Fatalf("expected 200 with overwritten image bytes, got %d (len=%d vs %d)", origRec2.Code, origRec2.Body.Len(), pngBuf2.Len())
+	}
+	if origRec2.Header().Get("ETag") == origETag1 {
+		t.Fatalf("expected new ETag after image overwrite, still got %q", origETag1)
 	}
 }
