@@ -1580,6 +1580,7 @@ export default function App() {
       const q = new URLSearchParams({ path: cleanTarget });
       if (targetTid) q.set('thread', targetTid);
       if (viewer?.kind === 'file' && viewer.path) q.set('from', viewer.path);
+      q.set('_ts', String(Date.now()));
       const rawUrl = withToken(`/api/projects/${targetPid}/file/raw?${q.toString()}`);
       const baseName = cleanTarget.split(/[/\\]/).pop() || cleanTarget;
       setLightboxImage({ url: rawUrl, name: baseName });
@@ -1620,6 +1621,7 @@ export default function App() {
       if ((res as { kind?: string }).kind === 'image') {
         const q = new URLSearchParams({ path: res.path });
         if (targetTid) q.set('thread', targetTid);
+        q.set('_ts', String(Date.now()));
         const rawUrl = withToken(`/api/projects/${targetPid}/file/raw?${q.toString()}`);
         setLightboxImage({ url: rawUrl, name: res.path.split(/[/\\]/).pop() || res.path });
         return;

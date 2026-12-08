@@ -16,6 +16,11 @@ import (
 	"strings"
 )
 
+func fileImageETag(absPath string, info os.FileInfo, variant string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%s", absPath, info.Size(), info.ModTime().UnixNano(), variant)))
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
+}
+
 // serveImageWithOptionalThumb serves an image file directly, or when `?w=<px>` is requested
 // generates and disk-caches a lightweight JPEG thumbnail (reducing multi-MB screenshots to ~30KB
 // for smooth public-network chat/markdown browsing while clicking opens the original).
@@ -25,6 +30,7 @@ func serveImageWithOptionalThumb(w http.ResponseWriter, r *http.Request, absPath
 		http.NotFound(w, r)
 		return
 	}
+	isImmutableUpload := strings.HasPrefix(r.URL.Path, "/api/uploads/")
 	reqW, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("w")))
 	canThumb := reqW > 0 &&
 		info.Size() > 4<<10 &&
@@ -41,8 +47,13 @@ func serveImageWithOptionalThumb(w http.ResponseWriter, r *http.Request, absPath
 				defer tf.Close()
 				if tinfo, err := tf.Stat(); err == nil && tinfo.Size() < info.Size() {
 					w.Header().Set("Content-Type", "image/jpeg")
-					w.Header().Set("Cache-Control", "private, max-age=604800")
-					http.ServeContent(w, r, filepath.Base(thumbPath), tinfo.ModTime(), tf)
+					w.Header().Set("ETag", fileImageETag(absPath, info, fmt.Sprintf("w%d", reqW)))
+					if isImmutableUpload {
+						w.Header().Set("Cache-Control", "private, max-age=604800")
+					} else {
+						w.Header().Set("Cache-Control", "private, no-cache")
+					}
+					http.ServeContent(w, r, filepath.Base(thumbPath), info.ModTime(), tf)
 					return
 				}
 			}
@@ -61,10 +72,11 @@ func serveImageWithOptionalThumb(w http.ResponseWriter, r *http.Request, absPath
 			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 		}
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/uploads/") {
+	w.Header().Set("ETag", fileImageETag(absPath, info, "orig"))
+	if isImmutableUpload {
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 	} else {
-		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Cache-Control", "private, no-cache")
 	}
 	http.ServeContent(w, r, filepath.Base(absPath), info.ModTime(), f)
 }

@@ -474,7 +474,11 @@ export function Markdown({
           rawSrc.split('/').pop()?.split('?')[0] ||
           '图片预览';
         if (onOpenImage) {
-          onOpenImage(rawSrc, name);
+          let openSrc = rawSrc;
+          if (/^\/api\/projects\/[^/]+\/file\/raw(?:\?|$)/i.test(openSrc)) {
+            openSrc += (openSrc.includes('?') ? '&' : '?') + `_ts=${Date.now()}`;
+          }
+          onOpenImage(openSrc, name);
         } else if (orig && onOpenFile) {
           onOpenFile(orig);
         }
