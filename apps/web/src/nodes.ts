@@ -2,13 +2,28 @@ import type { EngineStatus, ModelOption, NodeInfo, Project, SystemStatus, Thread
 
 export const KNOWN_ENGINES = ['agy', 'claude', 'gemini-cli'] as const;
 
+const CLAUDE_EFFORT_TIERS = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra High' },
+  { id: 'max', label: 'Max' },
+] as const;
+
+function claudeModelsWithEffort(baseId: string, familyName: string): ModelOption[] {
+  return CLAUDE_EFFORT_TIERS.map((tier) => ({
+    id: `${baseId}:${tier.id}`,
+    name: `${familyName} (${tier.label})`,
+  }));
+}
+
 export const FALLBACK_CLAUDE_MODELS: ModelOption[] = [
-  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
-  { id: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
+  ...claudeModelsWithEffort('opus', 'Opus Latest'),
+  ...claudeModelsWithEffort('sonnet', 'Sonnet Latest'),
+  { id: 'haiku', name: 'Haiku (Latest Alias)' },
+  ...claudeModelsWithEffort('claude-opus-4-6', 'Claude Opus 4.6'),
+  ...claudeModelsWithEffort('claude-sonnet-4-6', 'Claude Sonnet 4.6'),
   { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
-  { id: 'sonnet', name: 'Sonnet (alias)' },
-  { id: 'opus', name: 'Opus (alias)' },
-  { id: 'haiku', name: 'Haiku (alias)' },
 ];
 
 export function engineShortLabel(engine?: string): string {

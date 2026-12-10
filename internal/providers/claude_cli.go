@@ -14,17 +14,61 @@ import (
 	"time"
 )
 
-// DefaultClaudeModels returns the standard Claude Code CLI model choices,
-// including concrete model IDs and official Claude Code aliases.
-func DefaultClaudeModels() []ModelOption {
-	return []ModelOption{
-		{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6"},
-		{ID: "claude-opus-4-6", Name: "Claude Opus 4.6"},
-		{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"},
-		{ID: "sonnet", Name: "Sonnet (Latest Alias)"},
-		{ID: "opus", Name: "Opus (Latest Alias)"},
-		{ID: "haiku", Name: "Haiku (Latest Alias)"},
+// claudeEffortTiers lists the official Claude Code CLI `--effort` levels in ascending order.
+var claudeEffortTiers = []struct {
+	ID    string
+	Label string
+}{
+	{ID: "low", Label: "Low"},
+	{ID: "medium", Label: "Medium"},
+	{ID: "high", Label: "High"},
+	{ID: "xhigh", Label: "Extra High"},
+	{ID: "max", Label: "Max"},
+}
+
+// SplitClaudeModelEffort splits a combined AGU model selector like "opus:max" or
+// "claude-opus-4-6:xhigh" into its base Claude model ID/alias and `--effort` level.
+// Unknown suffixes are preserved untouched as part of the model name.
+func SplitClaudeModelEffort(raw string) (model string, effort string) {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return "", ""
 	}
+	idx := strings.LastIndex(m, ":")
+	if idx <= 0 || idx == len(m)-1 {
+		return m, ""
+	}
+	candidate := strings.ToLower(strings.TrimSpace(m[idx+1:]))
+	switch candidate {
+	case "low", "medium", "high", "xhigh", "max":
+		return strings.TrimSpace(m[:idx]), candidate
+	default:
+		return m, ""
+	}
+}
+
+func claudeModelsWithEffort(baseID, familyName string) []ModelOption {
+	out := make([]ModelOption, 0, len(claudeEffortTiers))
+	for _, tier := range claudeEffortTiers {
+		out = append(out, ModelOption{
+			ID:   baseID + ":" + tier.ID,
+			Name: fmt.Sprintf("%s (%s)", familyName, tier.Label),
+		})
+	}
+	return out
+}
+
+// DefaultClaudeModels returns the standard Claude Code CLI model choices,
+// including official aliases and concrete model IDs with `--effort` tiers.
+func DefaultClaudeModels() []ModelOption {
+	out := make([]ModelOption, 0, 22)
+	out = append(out, claudeModelsWithEffort("opus", "Opus Latest")...)
+	out = append(out, claudeModelsWithEffort("sonnet", "Sonnet Latest")...)
+	out = append(out, ModelOption{ID: "haiku", Name: "Haiku (Latest Alias)"})
+	out = append(out, claudeModelsWithEffort("claude-opus-4-6", "Claude Opus 4.6")...)
+	out = append(out, claudeModelsWithEffort("claude-sonnet-4-6", "Claude Sonnet 4.6")...)
+	out = append(out, ModelOption{ID: "claude-haiku-4-5", Name: "Claude Haiku 4.5"})
+	return out
 }
 
 // ResolveClaudeBinary locates `claude` / `claude.exe` from the configured path,
@@ -183,9 +227,12 @@ func (c *ClaudeCLI) Stream(ctx context.Context, req Request, onDelta func(Delta)
 		"--no-session-persistence",
 		"--tools", "",
 	}
-	model := pickClaudeModel(req.Model, c.defaultModel)
+	model, effort := SplitClaudeModelEffort(pickClaudeModel(req.Model, c.defaultModel))
 	if model != "" {
 		args = append(args, "--model", model)
+	}
+	if effort != "" {
+		args = append(args, "--effort", effort)
 	}
 
 	promptText := buildCLICoordinatorInput(req)

@@ -718,3 +718,58 @@ func TestClaudeRunnerErrorAndCancellation(t *testing.T) {
 		t.Fatalf("cancellation took too long: %v", elapsed)
 	}
 }
+
+func TestClaudeRunnerEffortFlag(t *testing.T) {
+	fakeBin := makeFakeClaudeBin(t)
+
+	// 1. Model with effort suffix emits both --model and --effort
+	var gotArgs []string
+	withFakeClaudeCommand(t, "echo-args", func(_ string, args []string) { gotArgs = append([]string(nil), args...) })
+	if _, err := RunTurn(context.Background(), TurnRequest{
+		WorkDir:    t.TempDir(),
+		Engine:     EngineClaude,
+		Binary:     fakeBin,
+		Model:      "opus:xhigh",
+		PromptText: "check effort",
+	}, Callbacks{}); err != nil {
+		t.Fatalf("RunTurn(opus:xhigh) failed: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--model opus") || !strings.Contains(joined, "--effort xhigh") {
+		t.Fatalf("expected --model opus and --effort xhigh in args, got %v", gotArgs)
+	}
+
+	// 2. Plain model ID without effort suffix omits --effort
+	gotArgs = nil
+	withFakeClaudeCommand(t, "echo-args", func(_ string, args []string) { gotArgs = append([]string(nil), args...) })
+	if _, err := RunTurn(context.Background(), TurnRequest{
+		WorkDir:    t.TempDir(),
+		Engine:     EngineClaude,
+		Binary:     fakeBin,
+		Model:      "claude-opus-4-6",
+		PromptText: "check plain model",
+	}, Callbacks{}); err != nil {
+		t.Fatalf("RunTurn(claude-opus-4-6) failed: %v", err)
+	}
+	joined = strings.Join(gotArgs, " ")
+	if !strings.Contains(joined, "--model claude-opus-4-6") || strings.Contains(joined, "--effort") {
+		t.Fatalf("expected --model claude-opus-4-6 without --effort, got %v", gotArgs)
+	}
+
+	// 3. Cross-engine model placeholder is stripped and never emits --effort
+	gotArgs = nil
+	withFakeClaudeCommand(t, "echo-args", func(_ string, args []string) { gotArgs = append([]string(nil), args...) })
+	if _, err := RunTurn(context.Background(), TurnRequest{
+		WorkDir:    t.TempDir(),
+		Engine:     EngineClaude,
+		Binary:     fakeBin,
+		Model:      "gemini-4-neon-high",
+		PromptText: "check cross-engine model",
+	}, Callbacks{}); err != nil {
+		t.Fatalf("RunTurn(gemini-4-neon-high) failed: %v", err)
+	}
+	joined = strings.Join(gotArgs, " ")
+	if strings.Contains(joined, "--model") || strings.Contains(joined, "--effort") {
+		t.Fatalf("expected no --model or --effort for non-claude placeholder, got %v", gotArgs)
+	}
+}
