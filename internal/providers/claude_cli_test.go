@@ -168,11 +168,66 @@ func TestClaudeCLIProviderStream(t *testing.T) {
 		t.Fatalf("expected dispatch tool call, got %+v", res2.ToolCalls)
 	}
 
-	// 3. Cancellation
+	// 3. Effort suffix in model selector emits --model <base> --effort <level>
+	t.Setenv("AGU_TEST_CLAUDE_PROV_MODE", "text")
+	if _, err := prov.Stream(context.Background(), Request{
+		Model:    "opus:max",
+		Messages: []Message{{Role: "user", Content: "deep check"}},
+	}, nil); err != nil {
+		t.Fatalf("Stream with effort failed: %v", err)
+	}
+	joinedEffort := strings.Join(capturedArgs, " ")
+	for _, want := range []string{"--model opus", "--effort max"} {
+		if !strings.Contains(joinedEffort, want) {
+			t.Errorf("missing expected flag %q in %v", want, capturedArgs)
+		}
+	}
+
+	// 4. Cancellation
 	t.Setenv("AGU_TEST_CLAUDE_PROV_MODE", "hang")
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	if _, err := prov.Stream(ctx, Request{Messages: []Message{{Role: "user", Content: "wait"}}}, nil); err != context.DeadlineExceeded {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestSplitClaudeModelEffortAndDefaults(t *testing.T) {
+	cases := []struct {
+		in         string
+		wantModel  string
+		wantEffort string
+	}{
+		{"", "", ""},
+		{"opus", "opus", ""},
+		{"opus:low", "opus", "low"},
+		{"opus:medium", "opus", "medium"},
+		{"opus:high", "opus", "high"},
+		{"opus:xhigh", "opus", "xhigh"},
+		{"opus:max", "opus", "max"},
+		{"claude-opus-4-6:MAX", "claude-opus-4-6", "max"},
+		{"custom:unknown", "custom:unknown", ""},
+		{":max", ":max", ""},
+	}
+	for _, tc := range cases {
+		gotM, gotE := SplitClaudeModelEffort(tc.in)
+		if gotM != tc.wantModel || gotE != tc.wantEffort {
+			t.Errorf("SplitClaudeModelEffort(%q) = (%q, %q), want (%q, %q)", tc.in, gotM, gotE, tc.wantModel, tc.wantEffort)
+		}
+	}
+
+	defaults := DefaultClaudeModels()
+	hasOpusMax := false
+	hasSonnetXHigh := false
+	for _, opt := range defaults {
+		if opt.ID == "opus:max" && opt.Name == "Opus Latest (Max)" {
+			hasOpusMax = true
+		}
+		if opt.ID == "sonnet:xhigh" && opt.Name == "Sonnet Latest (Extra High)" {
+			hasSonnetXHigh = true
+		}
+	}
+	if !hasOpusMax || !hasSonnetXHigh {
+		t.Fatalf("DefaultClaudeModels missing expected effort tiers: %+v", defaults)
 	}
 }

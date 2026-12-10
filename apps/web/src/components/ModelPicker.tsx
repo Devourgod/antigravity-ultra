@@ -20,10 +20,12 @@ const EFFORT_ORDER: Record<string, number> = {
   high: 2,
   xhigh: 3,
   'extra high': 3,
+  max: 4,
 };
 
 function normalizeTierLabel(raw: string): string {
   const low = raw.trim().toLowerCase();
+  if (low === 'max') return 'Max';
   if (low === 'xhigh' || low === 'extra high') return 'Extra High';
   if (low === 'high') return 'High';
   if (low === 'medium') return 'Medium';
@@ -37,9 +39,15 @@ function parseModelParts(opt: ModelOption): { family: string; tierLabel: string 
   if (m) {
     return { family: m[1].trim(), tierLabel: normalizeTierLabel(m[2]) };
   }
-  // Fallback parse from ID like gemini-4-neon-xhigh
+  // Fallback parse from ID like gemini-4-neon-xhigh or opus:max
   const idLow = opt.id.toLowerCase();
   for (const [suffix, label] of [
+    [':max', 'Max'],
+    [':xhigh', 'Extra High'],
+    [':high', 'High'],
+    [':medium', 'Medium'],
+    [':low', 'Low'],
+    ['-max', 'Max'],
     ['-xhigh', 'Extra High'],
     ['-high', 'High'],
     ['-medium', 'Medium'],

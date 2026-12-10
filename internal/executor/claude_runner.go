@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"agu/internal/acp"
+	"agu/internal/providers"
 )
 
 var makeClaudeCommand = func(bin string, args []string) *exec.Cmd {
@@ -47,8 +48,13 @@ func runClaudeTurn(ctx context.Context, req TurnRequest, cb Callbacks) (TurnResu
 		args = append(args, "--resume", strings.TrimSpace(req.CLISessionID))
 	}
 
-	if model := cleanClaudeModel(req.Model); model != "" {
-		args = append(args, "--model", model)
+	if model, effort := splitClaudeModelEffort(req.Model); model != "" || effort != "" {
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "--effort", effort)
+		}
 	}
 
 	if !resuming {
@@ -241,6 +247,14 @@ func cleanClaudeModel(model string) string {
 		return ""
 	}
 	return m
+}
+
+func splitClaudeModelEffort(raw string) (string, string) {
+	cleaned := cleanClaudeModel(raw)
+	if cleaned == "" {
+		return "", ""
+	}
+	return providers.SplitClaudeModelEffort(cleaned)
 }
 
 func buildClaudeRunnerEnv(configDir, authMode, apiKey string) []string {

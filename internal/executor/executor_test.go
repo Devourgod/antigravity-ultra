@@ -82,7 +82,12 @@ func TestDefaultClaudeModelsAndResolveBinary(t *testing.T) {
 	for _, m := range models {
 		seen[m.ID] = true
 	}
-	for _, want := range []string{"claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5", "sonnet", "opus", "haiku"} {
+	for _, want := range []string{
+		"opus:low", "opus:medium", "opus:high", "opus:xhigh", "opus:max",
+		"sonnet:medium", "sonnet:high", "sonnet:max",
+		"claude-opus-4-6:max", "claude-sonnet-4-6:high",
+		"haiku", "claude-haiku-4-5",
+	} {
 		if !seen[want] {
 			t.Errorf("missing expected Claude model %q in %+v", want, models)
 		}
