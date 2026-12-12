@@ -39,8 +39,8 @@ type GeminiConfig struct {
 }
 
 type CLIConfig struct {
-	// Engine chooses the local coding agent: "agy" (Antigravity CLI), "claude" (Claude Code CLI), or "gemini-cli".
-	Engine string `json:"engine"` // agy | claude | gemini-cli
+	// Engine chooses the local coding agent: "agy" (Antigravity CLI), "claude" (Claude Code CLI), "codex" (Codex CLI), or "gemini-cli".
+	Engine string `json:"engine"` // agy | claude | codex | gemini-cli
 	// AllowedEngines optionally restricts which CLIs may be selected on the local Hub node.
 	// Empty means all detected CLIs are selectable.
 	AllowedEngines []string `json:"allowedEngines,omitempty"`
@@ -137,12 +137,12 @@ func Load(path string) (Config, error) {
 	cfg.Path = path
 	// Normalize legacy provider names or empty defaults cleanly.
 	switch cfg.Provider {
-	case "agy", "claude", "gemini-cli", "gemini", "mock":
+	case "agy", "claude", "codex", "gemini-cli", "gemini", "mock":
 	default:
 		cfg.Provider = "agy"
 	}
 	switch cfg.CLI.Engine {
-	case "agy", "claude", "gemini-cli":
+	case "agy", "claude", "codex", "gemini-cli":
 	default:
 		cfg.CLI.Engine = "agy"
 	}

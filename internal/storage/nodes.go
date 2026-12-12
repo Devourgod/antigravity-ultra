@@ -15,7 +15,7 @@ import (
 const nodeCols = `id, name, os, arch, hostname, engines_json, allowed_engines_json, default_engine, workspace_root, last_seen_at, created_at`
 
 // NormalizeAllowedEngines canonicalizes and deduplicates an engine allowlist,
-// keeping only supported CLI engine IDs (agy | claude | gemini-cli).
+// keeping only supported CLI engine IDs (agy | claude | codex | gemini-cli).
 // An empty slice means unrestricted (all detected engines allowed).
 func NormalizeAllowedEngines(raw []string) []string {
 	if len(raw) == 0 {
@@ -78,6 +78,8 @@ func normalizeStoredEngine(raw string) string {
 		return "agy"
 	case "claude", "claude-code", "claude_code":
 		return "claude"
+	case "codex", "codex-cli", "codex_cli", "openai-codex":
+		return "codex"
 	case "gemini-cli", "gemini":
 		return "gemini-cli"
 	default:
