@@ -1,6 +1,6 @@
 import type { EngineStatus, ModelOption, NodeInfo, Project, SystemStatus, Thread } from './types';
 
-export const KNOWN_ENGINES = ['agy', 'claude', 'gemini-cli'] as const;
+export const KNOWN_ENGINES = ['agy', 'claude', 'codex', 'gemini-cli'] as const;
 
 export const FALLBACK_CLAUDE_MODELS: ModelOption[] = [
   { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' },
@@ -9,6 +9,18 @@ export const FALLBACK_CLAUDE_MODELS: ModelOption[] = [
   { id: 'sonnet', name: 'Sonnet (alias)' },
   { id: 'opus', name: 'Opus (alias)' },
   { id: 'haiku', name: 'Haiku (alias)' },
+];
+
+export const FALLBACK_CODEX_MODELS: ModelOption[] = [
+  { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra' },
+  { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol' },
+  { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
+  { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
+  { id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol' },
+  { id: 'gpt-6-astra', name: 'GPT-6-Astra' },
+  { id: 'gpt-6-sol', name: 'GPT-6-Sol' },
+  { id: 'gpt-6-luna', name: 'GPT-6-Luna' },
+  { id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' },
 ];
 
 export function engineShortLabel(engine?: string): string {
@@ -23,6 +35,8 @@ export function engineDisplayName(engine?: string): string {
       return 'Antigravity';
     case 'claude':
       return 'Claude Code';
+    case 'codex':
+      return 'Codex CLI';
     case 'gemini-cli':
       return 'Gemini CLI';
     default:
@@ -34,6 +48,8 @@ export function engineTextClass(engine?: string): string {
   switch ((engine || '').trim()) {
     case 'claude':
       return 'text-[#e09f67]';
+    case 'codex':
+      return 'text-[#38bdf8]';
     case 'gemini-cli':
       return 'text-[#58c08d]';
     default:
@@ -67,6 +83,11 @@ export function buildFallbackLocalNode(systemStatus?: SystemStatus): NodeInfo {
             engine: 'claude',
             available: Boolean(systemStatus?.claudeAvailable),
             resolvedPath: systemStatus?.claudeResolvedPath,
+          },
+          {
+            engine: 'codex',
+            available: Boolean(systemStatus?.codexAvailable),
+            resolvedPath: systemStatus?.codexResolvedPath,
           },
           {
             engine: 'gemini-cli',
@@ -182,6 +203,9 @@ export function getModelsForTarget(
   }
   if (cleanEngine === 'claude') {
     return FALLBACK_CLAUDE_MODELS;
+  }
+  if (cleanEngine === 'codex') {
+    return FALLBACK_CODEX_MODELS;
   }
   return [];
 }

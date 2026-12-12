@@ -480,6 +480,12 @@ export function SettingsModal({
   const claudePath =
     status?.claudeResolvedPath ||
     status?.engines?.find((e) => e.engine === 'claude')?.resolvedPath;
+  const codexDetected =
+    status?.codexAvailable ??
+    Boolean(status?.engines?.find((e) => e.engine === 'codex')?.available);
+  const codexPath =
+    status?.codexResolvedPath ||
+    status?.engines?.find((e) => e.engine === 'codex')?.resolvedPath;
   const executorModels = settings
     ? getModelsForTarget(nodes, 'local', settings.cliEngine, models, status ?? undefined)
     : models;
@@ -550,7 +556,7 @@ export function SettingsModal({
                       <div>
                         <h3 className="text-[15px] font-semibold text-[#e6eaf0]">引擎、模型与订阅</h3>
                         <p className="text-[12.5px] text-[#98a2b3] mt-1">
-                          支持 Antigravity CLI (agy)、Claude Code CLI (claude)、Gemini CLI 或 API Key SDK，单会话也可随时切换不同节点与引擎。
+                          支持 Antigravity CLI (agy)、Claude Code CLI (claude)、Codex CLI (codex)、Gemini CLI 或 API Key SDK，单会话也可随时切换不同节点与引擎。
                         </p>
                       </div>
                       <button
@@ -565,7 +571,7 @@ export function SettingsModal({
                       </button>
                     </div>
 
-                  <div className="grid sm:grid-cols-3 gap-2.5">
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                     <div
                       title={status?.agyResolvedPath || ''}
                       className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
@@ -611,6 +617,28 @@ export function SettingsModal({
                       </div>
                     </div>
                     <div
+                      title={codexPath || ''}
+                      className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
+                    >
+                      {!status ? (
+                        <Loader2 className="w-4 h-4 text-[#8b95a6] animate-spin mt-0.5 shrink-0" />
+                      ) : codexDetected ? (
+                        <CheckCircle2 className="w-4 h-4 text-[#58c08d] mt-0.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-4 h-4 text-[#e2b04a] mt-0.5 shrink-0" />
+                      )}
+                      <div className="text-[12px] min-w-0">
+                        <div className="font-medium text-[#e6eaf0]">Codex CLI (codex)</div>
+                        <div className="text-[#8b95a6] mt-0.5 truncate">
+                          {!status
+                            ? '检测中…'
+                            : codexDetected
+                              ? '已就绪 · Codex 订阅'
+                              : '未检测到 codex'}
+                        </div>
+                      </div>
+                    </div>
+                    <div
                       title={status?.cliResolvedPath || ''}
                       className="rounded-[9px] p-3 bg-[#12161c] border border-[#232a34] flex items-start gap-2.5"
                     >
@@ -651,6 +679,7 @@ export function SettingsModal({
                       >
                         <option value="agy">Antigravity CLI (agy · 推荐)</option>
                         <option value="claude">Claude Code CLI (claude)</option>
+                        <option value="codex">Codex CLI (codex)</option>
                         <option value="gemini-cli">Gemini CLI (Google OAuth 订阅)</option>
                         <option value="gemini">Gemini Go SDK (API Key)</option>
                         <option value="mock">Mock (本地演示)</option>
@@ -670,6 +699,7 @@ export function SettingsModal({
                       >
                         <option value="agy">Antigravity ACP (agy acp · 推荐)</option>
                         <option value="claude">Claude Code CLI (claude -p)</option>
+                        <option value="codex">Codex CLI (codex exec)</option>
                         <option value="gemini-cli">Gemini CLI ACP (gemini --acp)</option>
                       </select>
                     </div>

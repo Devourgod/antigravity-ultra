@@ -57,7 +57,9 @@ export function ThreadTargetBadge({
             ? 'bg-[#7aa7f7]/10 border-[#7aa7f7]/35 text-[#cfd6e2]'
             : target.engine === 'claude'
               ? 'bg-[#e09f67]/10 border-[#e09f67]/35 text-[#e09f67]'
-              : target.engine === 'gemini-cli'
+              : target.engine === 'codex'
+                ? 'bg-[#38bdf8]/10 border-[#38bdf8]/35 text-[#38bdf8]'
+                : target.engine === 'gemini-cli'
                 ? 'bg-[#58c08d]/10 border-[#58c08d]/35 text-[#58c08d]'
                 : 'bg-[#171c23] border-[#232a34] text-[#98a2b3]'
       }`}

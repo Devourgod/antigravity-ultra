@@ -115,10 +115,10 @@ func TestDetectEngines(t *testing.T) {
 	defer func() { listAgyModelsFunc = origList }()
 
 	statuses := DetectEngines(context.Background(), "", fakeClaude, "")
-	if len(statuses) != 3 {
-		t.Fatalf("expected 3 engine statuses, got %d", len(statuses))
+	if len(statuses) != 4 {
+		t.Fatalf("expected 4 engine statuses, got %d", len(statuses))
 	}
-	if statuses[0].Engine != EngineAgy || statuses[1].Engine != EngineClaude || statuses[2].Engine != EngineGeminiCLI {
+	if statuses[0].Engine != EngineAgy || statuses[1].Engine != EngineClaude || statuses[2].Engine != EngineCodex || statuses[3].Engine != EngineGeminiCLI {
 		t.Fatalf("unexpected engine order: %+v", statuses)
 	}
 	if !statuses[1].Available || statuses[1].ResolvedPath != fakeClaude {

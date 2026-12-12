@@ -17,16 +17,19 @@ import (
 const (
 	EngineAgy       = "agy"
 	EngineClaude    = "claude"
+	EngineCodex     = "codex"
 	EngineGeminiCLI = "gemini-cli"
 )
 
-// NormalizeEngine canonicalizes engine aliases to one of EngineAgy, EngineClaude, or EngineGeminiCLI.
+// NormalizeEngine canonicalizes engine aliases to one of EngineAgy, EngineClaude, EngineCodex, or EngineGeminiCLI.
 func NormalizeEngine(engine string) string {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
 	case "", "agy", "antigravity", "antigravity-cli":
 		return EngineAgy
 	case "claude", "claude-code", "claude_code", "claudecode":
 		return EngineClaude
+	case "codex", "codex-cli", "codex_cli", "openai-codex":
+		return EngineCodex
 	case "gemini", "gemini-cli", "gemini_cli", "geminicli":
 		return EngineGeminiCLI
 	default:
@@ -111,6 +114,8 @@ func RunTurn(ctx context.Context, req TurnRequest, cb Callbacks) (TurnResult, er
 		return runACPTurn(ctx, req, cb)
 	case EngineClaude:
 		return runClaudeTurn(ctx, req, cb)
+	case EngineCodex:
+		return runCodexTurn(ctx, req, cb)
 	default:
 		return TurnResult{}, fmt.Errorf("不支持的执行引擎: %s", engine)
 	}
@@ -125,6 +130,17 @@ func ResolveClaudeBinary(configured string) (string, error) {
 // DefaultClaudeModels returns the default list of Claude Code CLI models and aliases.
 func DefaultClaudeModels() []providers.ModelOption {
 	return providers.DefaultClaudeModels()
+}
+
+// ResolveCodexBinary locates `codex` / `codex.exe` from configured path, PATH,
+// or standard local installation directories on Windows/Linux/macOS.
+func ResolveCodexBinary(configured string) (string, error) {
+	return providers.ResolveCodexBinary(configured)
+}
+
+// DefaultCodexModels returns the default list of Codex CLI models.
+func DefaultCodexModels() []providers.ModelOption {
+	return providers.DefaultCodexModels()
 }
 
 // BuildMCPServerSpec constructs the stdio AGU MCP server specification used by both
@@ -174,13 +190,19 @@ const agyModelsCacheTTL = 5 * time.Minute
 
 var listAgyModelsFunc = providers.ListAgyModels
 
-// DetectEngines probes local availability and model lists for agy, claude, and gemini-cli.
+// DetectEngines probes local availability and model lists for agy, claude, codex, and gemini-cli.
 func DetectEngines(ctx context.Context, agyBin, claudeBin, geminiBin string) []EngineStatus {
+	return DetectEnginesWithCodex(ctx, agyBin, claudeBin, "", geminiBin)
+}
+
+// DetectEnginesWithCodex probes local availability and model lists for agy, claude, codex, and gemini-cli
+// with an explicit optional binary path for codex.
+func DetectEnginesWithCodex(ctx context.Context, agyBin, claudeBin, codexBin, geminiBin string) []EngineStatus {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	out := make([]EngineStatus, 3)
+	out := make([]EngineStatus, 4)
 
 	// 1. agy
 	agyStatus := EngineStatus{
@@ -206,7 +228,19 @@ func DetectEngines(ctx context.Context, agyBin, claudeBin, geminiBin string) []E
 	}
 	out[1] = claudeStatus
 
-	// 3. gemini-cli
+	// 3. codex
+	codexStatus := EngineStatus{
+		Engine: EngineCodex,
+		Binary: strings.TrimSpace(codexBin),
+		Models: providers.ListCodexModels(),
+	}
+	if p, err := ResolveCodexBinary(codexBin); err == nil {
+		codexStatus.Available = true
+		codexStatus.ResolvedPath = p
+	}
+	out[2] = codexStatus
+
+	// 4. gemini-cli
 	geminiStatus := EngineStatus{
 		Engine: EngineGeminiCLI,
 		Binary: strings.TrimSpace(geminiBin),
@@ -217,7 +251,7 @@ func DetectEngines(ctx context.Context, agyBin, claudeBin, geminiBin string) []E
 		geminiStatus.ResolvedPath = p
 		geminiStatus.FallbackNpx = viaNpx
 	}
-	out[2] = geminiStatus
+	out[3] = geminiStatus
 
 	return out
 }
