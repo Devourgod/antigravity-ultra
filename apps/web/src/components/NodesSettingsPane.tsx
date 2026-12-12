@@ -403,7 +403,7 @@ export function NodesSettingsPane({
             </span>
           </div>
           <p className="text-[12.5px] text-[#98a2b3] mt-1 leading-relaxed">
-            通过反向 WebSocket 将多台 Windows / Linux / macOS 电脑接入同一个 AGU 工作台，跨机并发跑 agy、Claude Code 或 Gemini CLI。
+            通过反向 WebSocket 将多台 Windows / Linux / macOS 电脑接入同一个 AGU 工作台，跨机并发跑 agy、Claude Code、Codex 或 Gemini CLI。
           </p>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -468,6 +468,7 @@ export function NodesSettingsPane({
                 <option value="">自动探测（按节点可用引擎）</option>
                 <option value="agy">Antigravity (agy)</option>
                 <option value="claude">Claude Code (claude)</option>
+                <option value="codex">Codex CLI (codex)</option>
                 <option value="gemini-cli">Gemini CLI (gemini-cli)</option>
               </select>
             </div>

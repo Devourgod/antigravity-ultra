@@ -222,6 +222,15 @@ func (r *Runtime) UpdateConfig(cfg config.Config) error {
 			return err
 		}
 		nextProv = providers.NewClaudeCLI(bin, cfg.Gemini.CoordinatorModel)
+	case "codex":
+		bin := ""
+		if cfg.CLI.Engine == "codex" {
+			bin = cfg.CLI.Binary
+		}
+		if _, err := providers.ResolveCodexBinary(bin); err != nil {
+			return err
+		}
+		nextProv = providers.NewCodexCLI(bin, cfg.Gemini.CoordinatorModel)
 	case "gemini":
 		if cfg.APIKey() == "" {
 			return fmt.Errorf("切换到 Gemini Go SDK 模式需要先填写 GEMINI_API_KEY")
@@ -256,6 +265,8 @@ type SystemStatus struct {
 	AgyResolvedPath    string                  `json:"agyResolvedPath,omitempty"`
 	ClaudeAvailable    bool                    `json:"claudeAvailable"`
 	ClaudeResolvedPath string                  `json:"claudeResolvedPath,omitempty"`
+	CodexAvailable     bool                    `json:"codexAvailable"`
+	CodexResolvedPath  string                  `json:"codexResolvedPath,omitempty"`
 	APIKeyConfigured   bool                    `json:"apiKeyConfigured"`
 	OAuthConfigured    bool                    `json:"oauthConfigured"`
 	CLIAuthMode        string                  `json:"cliAuthMode"`
@@ -294,12 +305,14 @@ func (r *Runtime) LocalEngines(ctx context.Context) []executor.EngineStatus {
 		ctx = context.Background()
 	}
 	cfg := r.Config()
-	var agyBin, claudeBin, geminiBin string
+	var agyBin, claudeBin, codexBin, geminiBin string
 	switch cfg.CLI.Engine {
 	case executor.EngineAgy:
 		agyBin = cfg.CLI.Binary
 	case executor.EngineClaude:
 		claudeBin = cfg.CLI.Binary
+	case executor.EngineCodex:
+		codexBin = cfg.CLI.Binary
 	case executor.EngineGeminiCLI:
 		geminiBin = cfg.CLI.Binary
 	}
@@ -307,7 +320,7 @@ func (r *Runtime) LocalEngines(ctx context.Context) []executor.EngineStatus {
 	// Runtime's SWR cache fills live agy models in the background.
 	probeCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	engines := executor.DetectEngines(probeCtx, agyBin, claudeBin, geminiBin)
+	engines := executor.DetectEnginesWithCodex(probeCtx, agyBin, claudeBin, codexBin, geminiBin)
 	for i := range engines {
 		if engines[i].Engine == executor.EngineAgy && engines[i].Available {
 			engines[i].Models = r.ListModels(ctx)
@@ -684,6 +697,9 @@ func (r *Runtime) SystemStatus() SystemStatus {
 		case executor.EngineClaude:
 			st.ClaudeAvailable = e.Available
 			st.ClaudeResolvedPath = e.ResolvedPath
+		case executor.EngineCodex:
+			st.CodexAvailable = e.Available
+			st.CodexResolvedPath = e.ResolvedPath
 		case executor.EngineGeminiCLI:
 			st.CLIAvailable = e.Available
 			st.CLIResolvedPath = e.ResolvedPath
@@ -1223,7 +1239,7 @@ func (r *Runtime) CreateSessionWithOptions(ctx context.Context, opts CreateSessi
 	if engine != "" {
 		engine = executor.NormalizeEngine(engine)
 		switch engine {
-		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 		default:
 			return domain.Thread{}, fmt.Errorf("不支持的执行引擎：%s", opts.Engine)
 		}

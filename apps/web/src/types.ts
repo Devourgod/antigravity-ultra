@@ -370,7 +370,7 @@ export interface ModelOption {
 }
 
 export interface EngineStatus {
-  engine: 'agy' | 'claude' | 'gemini-cli' | string;
+  engine: 'agy' | 'claude' | 'codex' | 'gemini-cli' | string;
   available: boolean;
   binary?: string;
   resolvedPath?: string;
@@ -399,11 +399,13 @@ export interface NodeInfo {
 
 export interface SystemStatus {
   provider: string;
-  cliEngine: 'agy' | 'claude' | 'gemini-cli';
+  cliEngine: 'agy' | 'claude' | 'codex' | 'gemini-cli';
   agyAvailable: boolean;
   agyResolvedPath?: string;
   claudeAvailable?: boolean;
   claudeResolvedPath?: string;
+  codexAvailable?: boolean;
+  codexResolvedPath?: string;
   engines?: EngineStatus[];
   apiKeyConfigured: boolean;
   oauthConfigured: boolean;
@@ -428,8 +430,8 @@ export interface PromptsConfig {
 }
 
 export interface Settings {
-  provider: 'agy' | 'claude' | 'gemini-cli' | 'gemini' | 'mock';
-  cliEngine: 'agy' | 'claude' | 'gemini-cli';
+  provider: 'agy' | 'claude' | 'codex' | 'gemini-cli' | 'gemini' | 'mock';
+  cliEngine: 'agy' | 'claude' | 'codex' | 'gemini-cli';
   apiKeyConfigured: boolean;
   oauthConfigured: boolean;
   cliAuthMode: 'oauth' | 'apikey';

@@ -642,7 +642,7 @@ func (r *Runtime) runRealACPTurn(ctx context.Context, t domain.Thread, turn doma
 	}
 
 	desiredModel := strings.TrimSpace(t.Model)
-	if desiredModel == "" || desiredModel == "agy-default" || desiredModel == "claude-default" || desiredModel == "gemini-cli" || desiredModel == "gemini-cli-default" || desiredModel == "mock-acp" {
+	if desiredModel == "" || desiredModel == "agy-default" || desiredModel == "claude-default" || desiredModel == "codex-default" || desiredModel == "gemini-cli" || desiredModel == "gemini-cli-default" || desiredModel == "mock-acp" {
 		if !isRemote && effectiveEngine == cfg.CLI.Engine {
 			desiredModel = strings.TrimSpace(cfg.CLI.Model)
 		} else {

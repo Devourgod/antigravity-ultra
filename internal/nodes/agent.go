@@ -41,6 +41,7 @@ type AgentConfig struct {
 	WorkspaceRoot   string
 	AgyBin          string
 	ClaudeBin       string
+	CodexBin        string
 	GeminiBin       string
 	ClaudeConfigDir string
 	Version           string
@@ -304,12 +305,13 @@ func runAgentOnce(
 		return false, false, fmt.Errorf("无法连接中心节点 %s: %w", wsURL, err)
 	}
 
-	detectFn := cfg.DetectEngines
-	if detectFn == nil {
-		detectFn = executor.DetectEngines
-	}
 	detectCtx, cancelDetect := context.WithTimeout(ctx, 10*time.Second)
-	engines := detectFn(detectCtx, cfg.AgyBin, cfg.ClaudeBin, cfg.GeminiBin)
+	var engines []executor.EngineStatus
+	if cfg.DetectEngines != nil {
+		engines = cfg.DetectEngines(detectCtx, cfg.AgyBin, cfg.ClaudeBin, cfg.GeminiBin)
+	} else {
+		engines = executor.DetectEnginesWithCodex(detectCtx, cfg.AgyBin, cfg.ClaudeBin, cfg.CodexBin, cfg.GeminiBin)
+	}
 	cancelDetect()
 
 	hostname, _ := os.Hostname()
@@ -625,6 +627,12 @@ func (s *agentSession) handleTurnStart(sessCtx context.Context, payload TurnStar
 	case executor.EngineClaude:
 		if strings.TrimSpace(s.cfg.ClaudeBin) != "" {
 			req.Binary = s.cfg.ClaudeBin
+		} else if strings.ContainsAny(req.Binary, `/\`) {
+			req.Binary = ""
+		}
+	case executor.EngineCodex:
+		if strings.TrimSpace(s.cfg.CodexBin) != "" {
+			req.Binary = s.cfg.CodexBin
 		} else if strings.ContainsAny(req.Binary, `/\`) {
 			req.Binary = ""
 		}

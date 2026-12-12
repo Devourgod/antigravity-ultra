@@ -371,10 +371,10 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.rt.Config()
-	if in.Provider != nil && (*in.Provider == "agy" || *in.Provider == "claude" || *in.Provider == "gemini-cli" || *in.Provider == "gemini" || *in.Provider == "mock") {
+	if in.Provider != nil && (*in.Provider == "agy" || *in.Provider == "claude" || *in.Provider == "codex" || *in.Provider == "gemini-cli" || *in.Provider == "gemini" || *in.Provider == "mock") {
 		cfg.Provider = *in.Provider
 	}
-	if in.CLIEngine != nil && (*in.CLIEngine == "agy" || *in.CLIEngine == "claude" || *in.CLIEngine == "gemini-cli") {
+	if in.CLIEngine != nil && (*in.CLIEngine == "agy" || *in.CLIEngine == "claude" || *in.CLIEngine == "codex" || *in.CLIEngine == "gemini-cli") {
 		cfg.CLI.Engine = *in.CLIEngine
 	}
 	if in.APIKey != nil {
@@ -402,7 +402,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.CLIBinary != nil {
 		bin := strings.TrimSpace(*in.CLIBinary)
-		if bin != "" && bin != "agy" && bin != "claude" && bin != "gemini" {
+		if bin != "" && bin != "agy" && bin != "claude" && bin != "codex" && bin != "gemini" {
 			writeJSON(w, 400, map[string]string{"error": "安全限制：不允许通过 HTTP 修改为自定义可执行文件路径"})
 			return
 		}
@@ -937,7 +937,7 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 	if engine != "" {
 		norm := executor.NormalizeEngine(engine)
 		switch norm {
-		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 			engine = norm
 		default:
 			writeJSON(w, 400, map[string]string{"error": "不支持的执行引擎：" + engine})
@@ -1296,7 +1296,7 @@ func (s *Server) handleSetThreadTarget(w http.ResponseWriter, r *http.Request) {
 		if v != "" {
 			norm := executor.NormalizeEngine(v)
 			switch norm {
-			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 				v = norm
 			default:
 				writeJSON(w, 400, map[string]string{"error": "不支持的执行引擎：" + v})
@@ -1371,7 +1371,7 @@ func validateAllowedEnginesInput(raw []string) ([]string, error) {
 		}
 		norm := executor.NormalizeEngine(trimmed)
 		switch norm {
-		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 			if !seen[norm] {
 				seen[norm] = true
 				out = append(out, norm)
@@ -1420,7 +1420,7 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 	if defEngine != "" {
 		norm := executor.NormalizeEngine(defEngine)
 		switch norm {
-		case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+		case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 			defEngine = norm
 		default:
 			writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + defEngine})
@@ -1495,7 +1495,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		if in.DefaultEngine != nil {
 			eng := executor.NormalizeEngine(strings.TrimSpace(*in.DefaultEngine))
 			switch eng {
-			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 			default:
 				writeJSON(w, 400, map[string]string{"error": "不支持的引擎：" + *in.DefaultEngine})
 				return
@@ -1554,7 +1554,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		if v != "" {
 			norm := executor.NormalizeEngine(v)
 			switch norm {
-			case executor.EngineAgy, executor.EngineClaude, executor.EngineGeminiCLI:
+			case executor.EngineAgy, executor.EngineClaude, executor.EngineCodex, executor.EngineGeminiCLI:
 				v = norm
 			default:
 				writeJSON(w, 400, map[string]string{"error": "不支持的默认引擎：" + v})

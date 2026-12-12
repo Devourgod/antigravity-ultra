@@ -56,11 +56,12 @@ func runAgent(args []string) error {
 	server := fs.String("server", "", "中心节点地址（也可用环境变量 AGU_SERVER，例如 http://192.168.1.10:17890）")
 	token := fs.String("token", "", "远程节点令牌（也可用环境变量 AGU_NODE_TOKEN）")
 	name := fs.String("name", "", "本机显示名称（默认取主机名）")
-	defaultEngine := fs.String("default-engine", "", "默认 CLI 引擎（agy | claude | gemini-cli）")
+	defaultEngine := fs.String("default-engine", "", "默认 CLI 引擎（agy | claude | codex | gemini-cli）")
 	workspace := fs.String("workspace", "", "可选：默认工作区总目录（未单独映射的项目将自动在此下创建子目录，也可用环境变量 AGU_WORKSPACE）")
 	noAutoUpdate := fs.Bool("no-auto-update", false, "禁用自动热更新（默认开启：检测到主控有新版二进制时在空闲期自动下载替换并重启）")
 	agyBin := fs.String("agy-bin", "", "可选：指定本地 agy 可执行文件路径")
 	claudeBin := fs.String("claude-bin", "", "可选：指定本地 claude 可执行文件路径")
+	codexBin := fs.String("codex-bin", "", "可选：指定本地 codex 可执行文件路径")
 	geminiBin := fs.String("gemini-bin", "", "可选：指定本地 gemini 可执行文件路径")
 	claudeConfigDir := fs.String("claude-config-dir", "", "可选：指定 Claude Code 的 CLAUDE_CONFIG_DIR 目录")
 	var roots rootMapFlag
@@ -112,6 +113,7 @@ func runAgent(args []string) error {
 		DisableAutoUpdate: *noAutoUpdate,
 		AgyBin:            strings.TrimSpace(*agyBin),
 		ClaudeBin:       strings.TrimSpace(*claudeBin),
+		CodexBin:        strings.TrimSpace(*codexBin),
 		GeminiBin:       strings.TrimSpace(*geminiBin),
 		ClaudeConfigDir: strings.TrimSpace(*claudeConfigDir),
 		Version:         version,
