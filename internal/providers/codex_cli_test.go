@@ -33,3 +33,21 @@ func TestMergeCodexModelsFromCachePreservesDefaultsAndAddsExtras(t *testing.T) {
 		t.Fatalf("expected hidden model omitted")
 	}
 }
+
+func TestSplitCodexModelAndEffortAndExpandTiers(t *testing.T) {
+	m, eff := SplitCodexModelAndEffort("gpt-6.3-astra@xhigh")
+	if m != "gpt-6.3-astra" || eff != "xhigh" {
+		t.Fatalf("unexpected split: model=%q effort=%q", m, eff)
+	}
+	m2, eff2 := SplitCodexModelAndEffort("gpt-6.3-astra")
+	if m2 != "gpt-6.3-astra" || eff2 != "" {
+		t.Fatalf("unexpected bare split: model=%q effort=%q", m2, eff2)
+	}
+	expanded := expandCodexModelTiers([]ModelOption{{ID: "gpt-6.3-astra", Name: "GPT-6.3-Astra"}})
+	if len(expanded) != 5 {
+		t.Fatalf("expected 5 reasoning tiers, got %d: %+v", len(expanded), expanded)
+	}
+	if expanded[0].ID != "gpt-6.3-astra@low" || expanded[4].ID != "gpt-6.3-astra@max" || expanded[4].Name != "GPT-6.3-Astra (Max)" {
+		t.Fatalf("unexpected expanded tiers: %+v", expanded)
+	}
+}

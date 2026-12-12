@@ -61,7 +61,7 @@ func TestBuildCodexExecArgs(t *testing.T) {
 	args := buildCodexExecArgs(TurnRequest{
 		WorkDir:     `F:\AI\YMXC`,
 		Mode:        "work",
-		Model:       "gpt-6.3-astra",
+		Model:       "gpt-6.3-astra@xhigh",
 		ProjectID:   "prj_1",
 		ThreadID:    "thd_1",
 		MCPCommand:  "agu.exe",
@@ -74,6 +74,7 @@ func TestBuildCodexExecArgs(t *testing.T) {
 		`-C F:\AI\YMXC`,
 		"--dangerously-bypass-approvals-and-sandbox",
 		"-m gpt-6.3-astra",
+		`-c model_reasoning_effort="xhigh"`,
 		"-c mcp_servers.agu=",
 		`-i C:\tmp\img1.png`,
 	} {

@@ -20,10 +20,14 @@ const EFFORT_ORDER: Record<string, number> = {
   high: 2,
   xhigh: 3,
   'extra high': 3,
+  max: 4,
+  ultra: 5,
 };
 
 function normalizeTierLabel(raw: string): string {
   const low = raw.trim().toLowerCase();
+  if (low === 'ultra') return 'Ultra';
+  if (low === 'max') return 'Max';
   if (low === 'xhigh' || low === 'extra high') return 'Extra High';
   if (low === 'high') return 'High';
   if (low === 'medium') return 'Medium';

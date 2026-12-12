@@ -29,19 +29,73 @@ func DefaultCodexModels() []ModelOption {
 	}
 }
 
+var codexReasoningEfforts = []struct {
+	id    string
+	label string
+}{
+	{id: "low", label: "Low"},
+	{id: "medium", label: "Medium"},
+	{id: "high", label: "High"},
+	{id: "xhigh", label: "Extra High"},
+	{id: "max", label: "Max"},
+}
+
+// SplitCodexModelAndEffort parses an optional "@<effort>" suffix (e.g. "gpt-6.3-astra@xhigh")
+// into the base Codex model slug and reasoning effort.
+func SplitCodexModelAndEffort(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	idx := strings.LastIndex(trimmed, "@")
+	if idx <= 0 || idx == len(trimmed)-1 {
+		return trimmed, ""
+	}
+	base := strings.TrimSpace(trimmed[:idx])
+	effort := strings.ToLower(strings.TrimSpace(trimmed[idx+1:]))
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "minimal":
+		return base, effort
+	default:
+		return trimmed, ""
+	}
+}
+
+func expandCodexModelTiers(base []ModelOption) []ModelOption {
+	out := make([]ModelOption, 0, len(base)*len(codexReasoningEfforts))
+	for _, m := range base {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		name := strings.TrimSpace(m.Name)
+		if name == "" {
+			name = id
+		}
+		for _, eff := range codexReasoningEfforts {
+			out = append(out, ModelOption{
+				ID:   id + "@" + eff.id,
+				Name: fmt.Sprintf("%s (%s)", name, eff.label),
+			})
+		}
+	}
+	return out
+}
+
 // ListCodexModels reads live models from ~/.codex/models_cache.json when available
 // and merges them with DefaultCodexModels so newer built-in models (e.g. gpt-6.3-astra,
-// gpt-6.2-sol) remain selectable even if the local cache omits them.
+// gpt-6.2-sol) remain selectable even if the local cache omits them, expanded across
+// the 5 reasoning effort tiers.
 func ListCodexModels() []ModelOption {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
-		return DefaultCodexModels()
+		return expandCodexModelTiers(DefaultCodexModels())
 	}
 	raw, err := os.ReadFile(filepath.Join(home, ".codex", "models_cache.json"))
 	if err != nil {
-		return DefaultCodexModels()
+		return expandCodexModelTiers(DefaultCodexModels())
 	}
-	return mergeCodexModelsFromCache(raw)
+	return expandCodexModelTiers(mergeCodexModelsFromCache(raw))
 }
 
 func mergeCodexModelsFromCache(raw []byte) []ModelOption {
@@ -227,8 +281,11 @@ func (c *CodexCLI) Stream(ctx context.Context, req Request, onDelta func(Delta))
 	if workDir != "" {
 		args = append(args, "-C", workDir)
 	}
-	if model := pickCodexModel(req.Model, c.defaultModel); model != "" {
+	if model, effort := SplitCodexModelAndEffort(pickCodexModel(req.Model, c.defaultModel)); model != "" {
 		args = append(args, "-m", model)
+		if effort != "" {
+			args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+		}
 	}
 	args = append(args, "-")
 
