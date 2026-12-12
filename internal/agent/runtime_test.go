@@ -506,3 +506,16 @@ func TestIsTransientUpstreamErrorText(t *testing.T) {
 		t.Fatalf("normal assistant reply mentioning 404 should not trigger transient retry")
 	}
 }
+
+func TestIsValidModelName(t *testing.T) {
+	for _, valid := range []string{"", "gpt-6.3-astra", "gpt-6.3-astra@xhigh", "gpt-6.2-sol@max", "claude-sonnet-4-6", "gemini-4-neon-high"} {
+		if !IsValidModelName(valid) {
+			t.Fatalf("expected %q to be valid", valid)
+		}
+	}
+	for _, invalid := range []string{"@bad", "bad model", "bad;rm", "bad$1"} {
+		if IsValidModelName(invalid) {
+			t.Fatalf("expected %q to be invalid", invalid)
+		}
+	}
+}
