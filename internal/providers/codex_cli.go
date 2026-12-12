@@ -29,8 +29,9 @@ func DefaultCodexModels() []ModelOption {
 	}
 }
 
-// ListCodexModels reads live models from ~/.codex/models_cache.json when available,
-// falling back to DefaultCodexModels.
+// ListCodexModels reads live models from ~/.codex/models_cache.json when available
+// and merges them with DefaultCodexModels so newer built-in models (e.g. gpt-6.3-astra,
+// gpt-6.2-sol) remain selectable even if the local cache omits them.
 func ListCodexModels() []ModelOption {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -40,6 +41,11 @@ func ListCodexModels() []ModelOption {
 	if err != nil {
 		return DefaultCodexModels()
 	}
+	return mergeCodexModelsFromCache(raw)
+}
+
+func mergeCodexModelsFromCache(raw []byte) []ModelOption {
+	defaults := DefaultCodexModels()
 	var cache struct {
 		Models []struct {
 			Slug        string `json:"slug"`
@@ -50,9 +56,13 @@ func ListCodexModels() []ModelOption {
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(raw, &cache); err != nil || len(cache.Models) == 0 {
-		return DefaultCodexModels()
+		return defaults
 	}
-	out := make([]ModelOption, 0, len(cache.Models))
+	defaultIdx := make(map[string]int, len(defaults))
+	for i, d := range defaults {
+		defaultIdx[d.ID] = i
+	}
+	extra := make([]ModelOption, 0, len(cache.Models))
 	seen := make(map[string]bool, len(cache.Models))
 	for _, m := range cache.Models {
 		if strings.EqualFold(strings.TrimSpace(m.Visibility), "hide") {
@@ -73,11 +83,18 @@ func ListCodexModels() []ModelOption {
 		if name == "" {
 			name = id
 		}
-		out = append(out, ModelOption{ID: id, Name: name})
+		if idx, ok := defaultIdx[id]; ok {
+			defaults[idx].Name = name
+			continue
+		}
+		extra = append(extra, ModelOption{ID: id, Name: name})
 	}
-	if len(out) == 0 {
-		return DefaultCodexModels()
+	if len(extra) == 0 {
+		return defaults
 	}
+	out := make([]ModelOption, 0, len(extra)+len(defaults))
+	out = append(out, extra...)
+	out = append(out, defaults...)
 	return out
 }
 
