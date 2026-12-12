@@ -814,9 +814,9 @@ func TestNodeAllowedEnginesRestrictionAndEnforcement(t *testing.T) {
 		t.Fatalf("expected 400 when selecting disallowed engine on remote node, got %d", badThreadResp.StatusCode)
 	}
 
-	// 3. Restrict local node to agy only via PATCH /api/nodes/local and verify persistence + rejection of claude
+	// 3. Restrict local node to agy+codex via PATCH /api/nodes/local and verify persistence + rejection of claude
 	patchLocalReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/nodes/local",
-		strings.NewReader(`{"allowedEngines":["agy"]}`))
+		strings.NewReader(`{"allowedEngines":["agy","codex"],"defaultEngine":"codex"}`))
 	patchLocalReq.Header.Set("Content-Type", "application/json")
 	patchLocalResp, err := http.DefaultClient.Do(patchLocalReq)
 	if err != nil {
@@ -827,12 +827,12 @@ func TestNodeAllowedEnginesRestrictionAndEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = patchLocalResp.Body.Close()
-	if patchLocalResp.StatusCode != http.StatusOK || len(localInfo.AllowedEngines) != 1 || localInfo.AllowedEngines[0] != "agy" {
+	if patchLocalResp.StatusCode != http.StatusOK || len(localInfo.AllowedEngines) != 2 || localInfo.AllowedEngines[0] != "agy" || localInfo.AllowedEngines[1] != "codex" || localInfo.DefaultEngine != "codex" {
 		t.Fatalf("unexpected local patch response: code=%d info=%+v", patchLocalResp.StatusCode, localInfo)
 	}
 	reloadedCfg, err := config.Load(cfg.Path)
-	if err != nil || len(reloadedCfg.CLI.AllowedEngines) != 1 || reloadedCfg.CLI.AllowedEngines[0] != "agy" {
-		t.Fatalf("expected local allowedEngines persisted in settings.json, got %+v err=%v", reloadedCfg.CLI.AllowedEngines, err)
+	if err != nil || len(reloadedCfg.CLI.AllowedEngines) != 2 || reloadedCfg.CLI.AllowedEngines[1] != "codex" || reloadedCfg.CLI.Engine != "codex" {
+		t.Fatalf("expected local allowedEngines + codex default persisted in settings.json, got %+v engine=%q err=%v", reloadedCfg.CLI.AllowedEngines, reloadedCfg.CLI.Engine, err)
 	}
 
 	// Disallowed claude on local MUST fail with 400
