@@ -11,7 +11,15 @@ export const FALLBACK_CLAUDE_MODELS: ModelOption[] = [
   { id: 'haiku', name: 'Haiku (alias)' },
 ];
 
-export const FALLBACK_CODEX_MODELS: ModelOption[] = [
+const CODEX_REASONING_TIERS = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra High' },
+  { id: 'max', label: 'Max' },
+] as const;
+
+const CODEX_BASE_MODELS: ModelOption[] = [
   { id: 'gpt-6.3-astra', name: 'GPT-6.3-Astra' },
   { id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol' },
   { id: 'gpt-6.2-astra', name: 'GPT-6.2-Astra' },
@@ -22,6 +30,13 @@ export const FALLBACK_CODEX_MODELS: ModelOption[] = [
   { id: 'gpt-6-luna', name: 'GPT-6-Luna' },
   { id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna' },
 ];
+
+export const FALLBACK_CODEX_MODELS: ModelOption[] = CODEX_BASE_MODELS.flatMap((m) =>
+  CODEX_REASONING_TIERS.map((tier) => ({
+    id: `${m.id}@${tier.id}`,
+    name: `${m.name} (${tier.label})`,
+  })),
+);
 
 export function engineShortLabel(engine?: string): string {
   const clean = (engine || '').trim();

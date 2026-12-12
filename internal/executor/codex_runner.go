@@ -197,8 +197,11 @@ func buildCodexExecArgs(req TurnRequest, imagePaths []string, resuming bool) []s
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 	}
 
-	if model := cleanCodexModel(req.Model); model != "" {
+	if model, effort := providers.SplitCodexModelAndEffort(cleanCodexModel(req.Model)); model != "" {
 		args = append(args, "-m", model)
+		if effort != "" {
+			args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+		}
 	}
 
 	for _, spec := range BuildMCPServerSpec(req) {
